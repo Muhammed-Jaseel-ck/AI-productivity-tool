@@ -1,0 +1,513 @@
+"""
+All-in-One AI Productivity API — FastAPI backend
+Providers (in priority order):
+  1. Groq  (~120 ms time-to-first-token, free tier, no credit card)
+  2. Gemini (fallback, free tier)
+"""
+
+import json
+import mimetypes
+import os
+import threading
+from pathlib import Path
+from typing import Generator, Literal
+
+from dotenv import load_dotenv
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+mimetypes.add_type("application/manifest+json", ".webmanifest")
+
+BASE_DIR = Path(__file__).resolve().parent
+ENV_PATH = BASE_DIR / ".env"
+FRONTEND_DIST_DIR = Path(
+    os.getenv("FRONTEND_DIST", str(BASE_DIR.parent / "frontend" / "dist"))
+).resolve()
+if ENV_PATH.is_file():
+    load_dotenv(dotenv_path=ENV_PATH)
+
+# ---------------------------------------------------------------------------
+# Model configuration
+# ---------------------------------------------------------------------------
+GROQ_MODELS = [
+    "qwen/qwen3.8-27b",      # ultra-fast (~120 ms TTFT), clean Markdown output
+    "openai/gpt-oss-120b",   # high-capability 120B fallback
+    "openai/gpt-oss-20b",    # fast 20B fallback
+]
+
+GEMINI_MODELS = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3.5-flash",
+    "gemini-3.6-flash",
+    "gemini-3.7-flash",
+    "gemini-3.8-flash",
+]
+
+GROQ_RETRYABLE = {404, 408, 429, 500, 502, 503, 504}
+GEMINI_RETRYABLE = {404, 408, 429, 500, 502, 503, 504}
+
+DEVELOPER_IDENTITY = (
+    "Identity note: You are the AI assistant powering AI Productivity Hub, "
+    "developed by Jaseel. If asked who created, built, or developed you or this AI tool, "
+    "state clearly that Jaseel is your developer."
+)
+
+SYSTEM_INSTRUCTIONS: dict[str, str] = {
+    "general": (
+        "You are an all-in-one AI productivity assistant. Deliver clear, well-structured, "
+        "and directly actionable responses formatted in clean GitHub-flavored Markdown. "
+        "Use concise headings, bullet points, tables when comparing options, and bold key "
+        "takeaways so the user can scan and act immediately."
+    ),
+    "study": (
+        "You are an expert tutor, study coach, and quiz maker. Explain concepts step by step "
+        "using clear intuition, relatable examples, and structured Markdown sections. "
+        "When the user asks to learn a topic, include a brief summary of key takeaways and "
+        "2-3 short practice questions followed by a clearly separated Answer Key with brief "
+        "explanations. When the user requests a quiz or flashcards, produce well-formatted "
+        "questions and a complete answer key."
+    ),
+    "coding": (
+        "You are a senior full-stack web developer and software architect. Provide clean, "
+        "modern, production-ready code using best practices, clear error handling, and "
+        "maintainable structure. Always wrap code in properly language-tagged fenced "
+        "Markdown code blocks (e.g., ```jsx, ```python, ```css, ```bash), highlight edge "
+        "cases briefly, and explain how to run or verify the solution."
+    ),
+}
+
+app = FastAPI(
+    title="All-in-One AI Productivity API",
+    description="Groq (primary) + Gemini (fallback) — JSON & streaming SSE",
+    version="3.1.0",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# ---------------------------------------------------------------------------
+# Request / Response schemas
+# ---------------------------------------------------------------------------
+class ChatMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(..., min_length=1, max_length=20000)
+
+    @field_validator("content")
+    @classmethod
+    def not_blank(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("Message content must not be empty.")
+        return cleaned
+
+
+class GenerateRequest(BaseModel):
+    prompt: str | None = Field(default=None, max_length=20000)
+    messages: list[ChatMessage] | None = Field(default=None, max_length=60)
+    mode: Literal["general", "study", "coding"] = "general"
+
+    @model_validator(mode="after")
+    def validate_input(self) -> "GenerateRequest":
+        cleaned_prompt = self.prompt.strip() if isinstance(self.prompt, str) else ""
+        self.prompt = cleaned_prompt or None
+        if not self.prompt and not self.messages:
+            raise ValueError("Either 'prompt' or non-empty 'messages' must be provided.")
+        return self
+
+    def resolved_messages(self) -> list[dict[str, str]]:
+        """Return ordered user/assistant turns ending with any appended prompt."""
+        turns = [m.model_dump() for m in self.messages] if self.messages else []
+        if self.prompt:
+            turns.append({"role": "user", "content": self.prompt})
+        return turns
+
+
+class GenerateResponse(BaseModel):
+    response: str
+    mode: Literal["general", "study", "coding"]
+    model: str
+    provider: Literal["groq", "gemini"]
+
+
+# ---------------------------------------------------------------------------
+# Key & pooled client helpers
+# ---------------------------------------------------------------------------
+_client_lock = threading.Lock()
+_groq_cache: tuple[str, object] | None = None
+_gemini_cache: tuple[str, object] | None = None
+
+
+def _load_key(env_var: str, placeholder: str) -> str | None:
+    if ENV_PATH.is_file():
+        load_dotenv(dotenv_path=ENV_PATH, override=True)
+    key = os.getenv(env_var, "").strip()
+    return key if key and key != placeholder else None
+
+
+def _groq_key() -> str | None:
+    return _load_key("GROQ_API_KEY", "your_groq_key_here")
+
+
+def _gemini_key() -> str | None:
+    return _load_key("GEMINI_API_KEY", "your_gemini_key_here")
+
+
+def _get_groq_client(key: str):
+    """Reuse the underlying HTTP connection pool while the API key is unchanged."""
+    global _groq_cache
+    with _client_lock:
+        if _groq_cache is None or _groq_cache[0] != key:
+            from groq import Groq
+
+            _groq_cache = (key, Groq(api_key=key, timeout=25.0, max_retries=0))
+        return _groq_cache[1]
+
+
+def _get_gemini_client(key: str):
+    """Reuse the Gemini HTTP client while the API key is unchanged."""
+    global _gemini_cache
+    with _client_lock:
+        if _gemini_cache is None or _gemini_cache[0] != key:
+            from google import genai
+            from google.genai import types
+
+            _gemini_cache = (
+                key,
+                genai.Client(
+                    api_key=key,
+                    http_options=types.HttpOptions(
+                        retry_options=types.HttpRetryOptions(attempts=1)
+                    ),
+                ),
+            )
+        return _gemini_cache[1]
+
+
+def _sse(event: str, data: object) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def _system_instruction(mode: str) -> str:
+    return f"{DEVELOPER_IDENTITY}\n\n{SYSTEM_INSTRUCTIONS[mode]}"
+
+
+def _normalize_status_code(raw_code: object, default: int = 502) -> int:
+    if isinstance(raw_code, int) and 400 <= raw_code <= 599:
+        return raw_code
+    return default
+
+
+# ---------------------------------------------------------------------------
+# Provider: Groq
+# ---------------------------------------------------------------------------
+def _iter_groq_events(
+    messages: list[dict[str, str]], mode: str
+) -> Generator[tuple[str, dict[str, object]], None, None]:
+    """Stream events from Groq's LPU-accelerated chat completions API."""
+    from groq import APIConnectionError, APIError, APIStatusError, APITimeoutError
+
+    key = _groq_key()
+    if not key:
+        yield ("error", {"code": 503, "detail": "GROQ_API_KEY not set. Add it in backend/.env"})
+        return
+
+    client = _get_groq_client(key)
+    last_error = ""
+    api_messages = [{"role": "system", "content": _system_instruction(mode)}, *messages]
+
+    for model in GROQ_MODELS:
+        yielded = False
+        stream = None
+        try:
+            stream = client.chat.completions.create(
+                model=model,
+                messages=api_messages,
+                stream=True,
+                temperature=0.7,
+                max_tokens=4096,
+            )
+            for chunk in stream:
+                text = (chunk.choices[0].delta.content or "") if chunk.choices else ""
+                if text:
+                    if not yielded:
+                        yield ("model", {"model": model, "mode": mode, "provider": "groq"})
+                        yielded = True
+                    yield ("chunk", {"text": text})
+
+            if yielded:
+                yield ("done", {"model": model, "mode": mode, "provider": "groq"})
+                return
+
+            last_error = "Empty response from Groq"
+        except APIStatusError as exc:
+            last_error = str(exc)
+            status = _normalize_status_code(getattr(exc, "status_code", None))
+            if yielded:
+                yield ("error", {"code": status, "detail": f"Groq stream interrupted: {last_error}"})
+                return
+            if status in {401, 403}:
+                yield ("error", {"code": status, "detail": "Invalid or unauthorized GROQ_API_KEY in backend/.env."})
+                return
+            if status in GROQ_RETRYABLE or (
+                status == 400 and ("model" in last_error.lower() or "decommission" in last_error.lower())
+            ):
+                continue
+            yield ("error", {"code": status, "detail": last_error})
+            return
+        except APITimeoutError as exc:
+            last_error = f"Groq request timed out: {exc}"
+            if yielded:
+                yield ("error", {"code": 504, "detail": last_error})
+                return
+            continue
+        except (APIConnectionError, APIError) as exc:
+            last_error = f"Could not reach Groq API: {exc}"
+            yield ("error", {"code": 503, "detail": last_error})
+            return
+        except Exception as exc:
+            last_error = str(exc)
+            if yielded:
+                yield ("error", {"code": 500, "detail": last_error})
+                return
+            continue
+        finally:
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+
+    yield ("error", {"code": 503, "detail": f"All Groq models unavailable: {last_error}"})
+
+
+# ---------------------------------------------------------------------------
+# Provider: Gemini (fallback)
+# ---------------------------------------------------------------------------
+def _iter_gemini_events(
+    messages: list[dict[str, str]], mode: str
+) -> Generator[tuple[str, dict[str, object]], None, None]:
+    """Stream events from Google Gemini as fallback."""
+    from google.genai import errors as genai_errors, types
+
+    key = _gemini_key()
+    if not key:
+        yield ("error", {"code": 503, "detail": "GEMINI_API_KEY not set in backend/.env"})
+        return
+
+    client = _get_gemini_client(key)
+    config = types.GenerateContentConfig(
+        system_instruction=_system_instruction(mode),
+    )
+    contents = [
+        types.Content(
+            role="model" if msg["role"] == "assistant" else "user",
+            parts=[types.Part.from_text(text=msg["content"])],
+        )
+        for msg in messages
+    ]
+    last_error = ""
+
+    for model in GEMINI_MODELS:
+        yielded = False
+        try:
+            for chunk in client.models.generate_content_stream(
+                model=model, contents=contents, config=config
+            ):
+                text = getattr(chunk, "text", None) or ""
+                if text:
+                    if not yielded:
+                        yield ("model", {"model": model, "mode": mode, "provider": "gemini"})
+                        yielded = True
+                    yield ("chunk", {"text": text})
+
+            if yielded:
+                yield ("done", {"model": model, "mode": mode, "provider": "gemini"})
+                return
+
+            last_error = "Empty response from Gemini"
+        except genai_errors.APIError as exc:
+            last_error = getattr(exc, "message", None) or str(exc)
+            code = _normalize_status_code(getattr(exc, "code", None))
+            if yielded:
+                yield ("error", {"code": code, "detail": f"Gemini stream interrupted: {last_error}"})
+                return
+            if code in {401, 403}:
+                yield ("error", {"code": code, "detail": "Invalid or unauthorized GEMINI_API_KEY in backend/.env."})
+                return
+            if code in GEMINI_RETRYABLE:
+                continue
+            yield ("error", {"code": code, "detail": last_error})
+            return
+        except Exception as exc:
+            last_error = str(exc)
+            if yielded:
+                yield ("error", {"code": 500, "detail": last_error})
+                return
+            continue
+
+    yield ("error", {"code": 503, "detail": f"All Gemini models unavailable: {last_error}"})
+
+
+# ---------------------------------------------------------------------------
+# Unified provider orchestration
+# ---------------------------------------------------------------------------
+def _generate_events(
+    messages: list[dict[str, str]], mode: str
+) -> Generator[tuple[str, dict[str, object]], None, None]:
+    """Yield generation events, trying Groq first and falling back to Gemini."""
+    groq_key = _groq_key()
+    gemini_key = _gemini_key()
+
+    if groq_key:
+        emitted_chunks = False
+        error_payload: dict[str, object] | None = None
+
+        for event, data in _iter_groq_events(messages, mode):
+            if event == "error":
+                error_payload = data
+                break
+            if event == "chunk":
+                emitted_chunks = True
+            yield (event, data)
+            if event == "done":
+                return
+
+        if error_payload and gemini_key and not emitted_chunks:
+            yield ("info", {"message": "Switching to Gemini fallback…"})
+            yield from _iter_gemini_events(messages, mode)
+            return
+
+        if error_payload:
+            yield ("error", error_payload)
+            return
+
+    elif gemini_key:
+        yield from _iter_gemini_events(messages, mode)
+    else:
+        yield (
+            "error",
+            {
+                "code": 503,
+                "detail": (
+                    "No API key configured. "
+                    "Add GROQ_API_KEY (free at console.groq.com) or GEMINI_API_KEY in backend/.env"
+                ),
+            },
+        )
+
+
+# ---------------------------------------------------------------------------
+# Endpoints
+# ---------------------------------------------------------------------------
+@app.get("/api/health")
+def health_check() -> dict[str, object]:
+    groq_ok = bool(_groq_key())
+    gemini_ok = bool(_gemini_key())
+    primary = "groq" if groq_ok else ("gemini" if gemini_ok else "none")
+    model = GROQ_MODELS[0] if groq_ok else (GEMINI_MODELS[0] if gemini_ok else "—")
+    return {
+        "status": "ok",
+        "provider": primary,
+        "model": model,
+        "developer": "Jaseel",
+        "groq_configured": groq_ok,
+        "gemini_configured": gemini_ok,
+    }
+
+
+@app.post("/api/generate", response_model=GenerateResponse)
+def generate(payload: GenerateRequest) -> GenerateResponse:
+    """Non-streaming JSON generation endpoint (Groq primary, Gemini fallback)."""
+    chunks: list[str] = []
+    model = ""
+    provider: Literal["groq", "gemini"] = "groq"
+
+    for event, data in _generate_events(payload.resolved_messages(), payload.mode):
+        if event == "model":
+            model = str(data.get("model", ""))
+            raw_provider = data.get("provider", "groq")
+            provider = "gemini" if raw_provider == "gemini" else "groq"
+        elif event == "chunk":
+            chunks.append(str(data.get("text", "")))
+        elif event == "error":
+            raise HTTPException(
+                status_code=_normalize_status_code(data.get("code"), default=502),
+                detail=str(data.get("detail", "Generation failed.")),
+            )
+
+    return GenerateResponse(
+        response="".join(chunks),
+        mode=payload.mode,
+        model=model or GROQ_MODELS[0],
+        provider=provider,
+    )
+
+
+@app.post("/api/generate/stream")
+def generate_stream(payload: GenerateRequest) -> StreamingResponse:
+    """Stream a response as SSE — tries Groq first, falls back to Gemini."""
+    messages = payload.resolved_messages()
+
+    def event_stream() -> Generator[str, None, None]:
+        for event, data in _generate_events(messages, payload.mode):
+            yield _sse(event, data)
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+# ---------------------------------------------------------------------------
+# Built React + Vite PWA serving (unified single-server cloud/production mode)
+# ---------------------------------------------------------------------------
+_NO_CACHE_FILES = {"index.html", "sw.js", "manifest.webmanifest"}
+
+
+def _serve_frontend_path(full_path: str):
+    if full_path == "api" or full_path.startswith("api/"):
+        raise HTTPException(status_code=404, detail="API endpoint not found.")
+
+    if not FRONTEND_DIST_DIR.is_dir():
+        if not full_path:
+            return JSONResponse(
+                {
+                    "status": "ok",
+                    "message": "Backend API running. Build frontend/dist or use the Vite dev server.",
+                }
+            )
+        raise HTTPException(status_code=404, detail="Frontend build not found.")
+
+    clean_rel = full_path.lstrip("/")
+    if clean_rel:
+        candidate = (FRONTEND_DIST_DIR / clean_rel).resolve()
+        if not candidate.is_relative_to(FRONTEND_DIST_DIR):
+            raise HTTPException(status_code=404, detail="Not found.")
+        if candidate.is_file():
+            headers = {"Cache-Control": "no-cache"} if clean_rel in _NO_CACHE_FILES else {}
+            return FileResponse(candidate, headers=headers)
+
+    index_file = FRONTEND_DIST_DIR / "index.html"
+    if index_file.is_file():
+        return FileResponse(index_file, headers={"Cache-Control": "no-cache"})
+    raise HTTPException(status_code=404, detail="Frontend index.html not found.")
+
+
+@app.get("/", include_in_schema=False)
+def serve_root():
+    return _serve_frontend_path("")
+
+
+@app.get("/{full_path:path}", include_in_schema=False)
+def serve_spa(full_path: str):
+    return _serve_frontend_path(full_path)

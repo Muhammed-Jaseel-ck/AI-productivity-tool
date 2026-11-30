@@ -1,0 +1,1046 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import ReactMarkdown from 'react-markdown'
+import remarkGfm from 'remark-gfm'
+import rehypeHighlight from 'rehype-highlight'
+import 'highlight.js/styles/github-dark.css'
+import {
+  AlertCircle,
+  ArrowDown,
+  ArrowUp,
+  BookOpen,
+  Check,
+  Code2,
+  Copy,
+  Download,
+  Loader2,
+  Menu,
+  MessageSquare,
+  Plus,
+  RotateCcw,
+  Sparkles,
+  Square,
+  Terminal,
+  Trash2,
+  User,
+  X,
+} from 'lucide-react'
+import './App.css'
+
+const USE_LOCAL_BACKEND_ORIGIN =
+  typeof window !== 'undefined' &&
+  (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') &&
+  window.location.port === '5173'
+const API_BASE_URL = USE_LOCAL_BACKEND_ORIGIN ? 'http://127.0.0.1:8000' : ''
+const STREAM_ENDPOINT = `${API_BASE_URL}/api/generate/stream`
+const HEALTH_ENDPOINT = `${API_BASE_URL}/api/health`
+const STORAGE_KEY = 'ai_hub_chats_v1'
+const MAX_SAVED_CHATS = 30
+const MAX_CONTEXT_TURNS = 30
+
+const MODES = [
+  {
+    id: 'general',
+    label: 'General',
+    shortLabel: 'General',
+    subtitle: 'Writing, planning & productivity',
+    placeholder: 'Message AI Productivity Hub…',
+    icon: Sparkles,
+    starters: [
+      { title: 'Morning routine', prompt: 'Create a focused 5-step morning productivity routine' },
+      { title: 'Follow-up email', prompt: 'Draft a polite follow-up email after a client demo' },
+      { title: 'Work model pros & cons', prompt: 'Summarize the pros and cons of remote vs. hybrid work in a table' },
+    ],
+  },
+  {
+    id: 'study',
+    label: 'Study & Quiz',
+    shortLabel: 'Study',
+    subtitle: 'Tutor, breakdowns & quizzes',
+    placeholder: 'Ask to explain a topic, quiz you, or make flashcards…',
+    icon: BookOpen,
+    starters: [
+      { title: 'HTTP & REST quiz', prompt: 'Explain how HTTP & REST APIs work, then give me a 3-question quiz' },
+      { title: 'Big-O flashcards', prompt: 'Create 5 flashcards for Big-O time complexity basics' },
+      { title: 'Python practice', prompt: 'Teach me Python list comprehensions with examples and a quick test' },
+    ],
+  },
+  {
+    id: 'coding',
+    label: 'Website & Coding',
+    shortLabel: 'Coding',
+    subtitle: 'React, APIs, CSS & debugging',
+    placeholder: 'Describe a feature, component, bug, or architecture question…',
+    icon: Code2,
+    starters: [
+      { title: 'React pricing card', prompt: 'Build a responsive React pricing card component with clean CSS' },
+      { title: 'FastAPI validation', prompt: 'Write a FastAPI endpoint with Pydantic validation and error handling' },
+      { title: 'Debounce hook', prompt: 'Explain how to debounce search inputs in React using a custom hook' },
+    ],
+  },
+]
+
+function makeId(prefix = 'id') {
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
+}
+
+function buildChatTitle(text) {
+  const clean = text.replace(/\s+/g, ' ').trim()
+  return clean.length > 44 ? `${clean.slice(0, 44)}…` : clean || 'New Chat'
+}
+
+function formatTime(date = new Date()) {
+  return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+}
+
+function createChatMessage({ role, content = '', model, provider }) {
+  return {
+    id: makeId(role === 'user' ? 'u' : 'a'),
+    role,
+    content,
+    ...(model ? { model } : {}),
+    ...(provider ? { provider } : {}),
+    timestamp: formatTime(),
+  }
+}
+
+function createChatEntry({ title, mode, model, provider, messages }) {
+  return {
+    id: makeId('chat'),
+    title,
+    mode,
+    model,
+    provider,
+    updatedAt: Date.now(),
+    messages,
+  }
+}
+
+function toApiMessages(messages) {
+  return messages
+    .filter((m) => m.content.trim())
+    .map((m) => ({ role: m.role, content: m.content }))
+}
+
+function loadSavedChats() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY)
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    return Array.isArray(parsed) ? parsed : []
+  } catch {
+    return []
+  }
+}
+
+function saveChats(chats) {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(chats.slice(0, MAX_SAVED_CHATS)))
+  } catch {
+    // Ignore storage quota errors cleanly
+  }
+}
+
+function extractTextFromChildren(node) {
+  if (typeof node === 'string' || typeof node === 'number') return String(node)
+  if (Array.isArray(node)) return node.map(extractTextFromChildren).join('')
+  if (node && typeof node === 'object' && node.props?.children !== undefined) {
+    return extractTextFromChildren(node.props.children)
+  }
+  return ''
+}
+
+function CodeBlock({ className, children, ...props }) {
+  const [copied, setCopied] = useState(false)
+  const languageMatch = /language-([\w-]+)/.exec(className || '')
+  const codeText = extractTextFromChildren(children).replace(/\n$/, '')
+  const isBlock = Boolean(languageMatch) || codeText.includes('\n')
+
+  if (!isBlock) {
+    return <code className={className} {...props}>{children}</code>
+  }
+
+  const language = languageMatch ? languageMatch[1] : 'code'
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(codeText)
+      setCopied(true)
+      setTimeout(() => setCopied(false), 1800)
+    } catch {
+      setCopied(false)
+    }
+  }
+
+  return (
+    <div className="code-block-wrapper">
+      <div className="code-block-header">
+        <span className="code-lang">{language}</span>
+        <button type="button" className="copy-code-btn" onClick={handleCopy}>
+          {copied ? <Check size={13} /> : <Copy size={13} />}
+          {copied ? 'Copied' : 'Copy'}
+        </button>
+      </div>
+      <pre>
+        <code className={className} {...props}>{children}</code>
+      </pre>
+    </div>
+  )
+}
+
+function MessageRow({
+  message,
+  modeId,
+  isStreamingThis,
+  isLastAssistant,
+  canRegenerate,
+  onRegenerate,
+}) {
+  const [copied, setCopied] = useState(false)
+  const modeMeta = MODES.find((m) => m.id === modeId) || MODES[0]
+
+  const handleCopy = async () => {
+    if (!message.content) return
+    try {
+      await navigator.clipboard.writeText(message.content)
+      setCopied(true)
+      setTimeout(() => setCopied(false), 1800)
+    } catch {
+      setCopied(false)
+    }
+  }
+
+  if (message.role === 'user') {
+    return (
+      <div className="msg-row msg-row-user">
+        <div className="user-bubble">
+          <div className="user-bubble-text">{message.content}</div>
+        </div>
+        <div className="msg-avatar msg-avatar-user" aria-hidden="true">
+          <User size={15} />
+        </div>
+      </div>
+    )
+  }
+
+  const providerTag = message.provider === 'gemini' ? '◆ Gemini' : '⚡ Groq'
+
+  return (
+    <div className="msg-row msg-row-assistant">
+      <div className="msg-avatar msg-avatar-ai" data-mode={modeId} aria-hidden="true">
+        <Sparkles size={15} />
+      </div>
+      <div className="assistant-body">
+        {message.content ? (
+          <div className="markdown-content">
+            <ReactMarkdown
+              remarkPlugins={[remarkGfm]}
+              rehypePlugins={[rehypeHighlight]}
+              components={{
+                code: CodeBlock,
+                a: (props) => <a {...props} target="_blank" rel="noopener noreferrer" />,
+              }}
+            >
+              {message.content}
+            </ReactMarkdown>
+            {isStreamingThis && <span className="cursor-blink">▌</span>}
+          </div>
+        ) : isStreamingThis ? (
+          <div className="loading-state">
+            <div className="loading-title">
+              <Loader2 size={16} className="spin" />
+              <span>Thinking in {modeMeta.label} mode…</span>
+            </div>
+            <div className="skeleton-line" style={{ width: '78%' }} />
+            <div className="skeleton-line" style={{ width: '56%' }} />
+          </div>
+        ) : null}
+
+        {!isStreamingThis && message.content && (
+          <div className="msg-actions">
+            <button type="button" className="msg-action-btn" onClick={handleCopy}>
+              {copied ? <Check size={13} /> : <Copy size={13} />}
+              {copied ? 'Copied' : 'Copy'}
+            </button>
+            {isLastAssistant && canRegenerate && (
+              <button type="button" className="msg-action-btn" onClick={onRegenerate}>
+                <RotateCcw size={13} />
+                Regenerate
+              </button>
+            )}
+            {message.model && (
+              <span className="msg-model-meta">
+                {providerTag} · {message.model}
+              </span>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
+
+export default function App() {
+  const [chats, setChats] = useState(loadSavedChats)
+  const [activeChatId, setActiveChatId] = useState(null)
+  const [selectedMode, setSelectedMode] = useState('general')
+  const [prompt, setPrompt] = useState('')
+  const [streamingChatId, setStreamingChatId] = useState(null)
+  const [responseModel, setResponseModel] = useState('qwen/qwen3.8-27b')
+  const [responseProvider, setResponseProvider] = useState('groq')
+  const [error, setError] = useState('')
+  const [sidebarOpen, setSidebarOpen] = useState(false)
+  const [showScrollBtn, setShowScrollBtn] = useState(false)
+  const [installPrompt, setInstallPrompt] = useState(null)
+  const [isStandalone, setIsStandalone] = useState(() =>
+    typeof window !== 'undefined' && window.matchMedia('(display-mode: standalone)').matches
+  )
+  const [backendStatus, setBackendStatus] = useState({
+    state: 'checking',
+    detail: 'Checking backend connection…',
+  })
+
+  const abortRef = useRef(null)
+  const threadRef = useRef(null)
+  const textareaRef = useRef(null)
+  const autoScrollRef = useRef(true)
+
+  const isStreaming = Boolean(streamingChatId)
+  const activeChat = chats.find((c) => c.id === activeChatId) || null
+  const activeMessages = activeChat?.messages || []
+  const lastMessageContent = activeMessages[activeMessages.length - 1]?.content
+  const currentMode = MODES.find((m) => m.id === selectedMode) || MODES[0]
+  const CurrentModeIcon = currentMode.icon
+
+  // Persist chats to localStorage
+  useEffect(() => {
+    saveChats(chats)
+  }, [chats])
+
+  // Track PWA installability & standalone mode
+  useEffect(() => {
+    const onBeforeInstall = (e) => {
+      e.preventDefault()
+      setInstallPrompt(e)
+    }
+    const onInstalled = () => {
+      setInstallPrompt(null)
+      setIsStandalone(true)
+    }
+    window.addEventListener('beforeinstallprompt', onBeforeInstall)
+    window.addEventListener('appinstalled', onInstalled)
+    return () => {
+      window.removeEventListener('beforeinstallprompt', onBeforeInstall)
+      window.removeEventListener('appinstalled', onInstalled)
+    }
+  }, [])
+
+  // Health check on startup & focus
+  useEffect(() => {
+    let cancelled = false
+    async function checkHealth() {
+      try {
+        const res = await fetch(HEALTH_ENDPOINT)
+        if (!res.ok) throw new Error(`HTTP ${res.status}`)
+        const data = await res.json()
+        if (cancelled) return
+        if (data.model) setResponseModel(data.model)
+        if (data.provider) setResponseProvider(data.provider)
+        const configured = data.groq_configured || data.gemini_configured
+        setBackendStatus(
+          configured
+            ? {
+                state: 'ready',
+                detail: `Online · ${data.provider === 'groq' ? '⚡ Groq' : '◆ Gemini'} · ${data.model}`,
+              }
+            : { state: 'warn', detail: 'Online · Add GROQ_API_KEY in backend/.env' }
+        )
+      } catch {
+        if (!cancelled) {
+          setBackendStatus({
+            state: 'offline',
+            detail: USE_LOCAL_BACKEND_ORIGIN
+              ? 'Offline · Run uvicorn main:app on port 8000'
+              : 'Offline · Server starting or unreachable',
+          })
+        }
+      }
+    }
+    checkHealth()
+    const onFocus = () => checkHealth()
+    window.addEventListener('focus', onFocus)
+    return () => {
+      cancelled = true
+      window.removeEventListener('focus', onFocus)
+    }
+  }, [])
+
+  // Auto-resize composer textarea cleanly
+  useEffect(() => {
+    const el = textareaRef.current
+    if (!el) return
+    el.style.height = 'auto'
+    el.style.height = `${Math.min(el.scrollHeight, 180)}px`
+  }, [prompt])
+
+  const scrollToBottom = useCallback((behavior = 'smooth') => {
+    const el = threadRef.current
+    if (!el) return
+    el.scrollTo({ top: el.scrollHeight, behavior })
+    autoScrollRef.current = true
+    setShowScrollBtn(false)
+  }, [])
+
+  // Scroll along with streamed tokens if user hasn't scrolled up
+  useEffect(() => {
+    if (autoScrollRef.current && threadRef.current) {
+      threadRef.current.scrollTop = threadRef.current.scrollHeight
+    }
+  }, [activeMessages.length, lastMessageContent])
+
+  const handleThreadScroll = () => {
+    const el = threadRef.current
+    if (!el) return
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight
+    const nearBottom = distanceFromBottom < 80
+    autoScrollRef.current = nearBottom
+    setShowScrollBtn(!nearBottom && activeMessages.length > 0)
+  }
+
+  const stopStreaming = useCallback(() => {
+    if (abortRef.current) {
+      abortRef.current.abort()
+      abortRef.current = null
+    }
+    setStreamingChatId(null)
+  }, [])
+
+  const handleInstallApp = async () => {
+    if (!installPrompt) return
+    await installPrompt.prompt()
+    const choice = await installPrompt.userChoice.catch(() => null)
+    if (choice?.outcome === 'accepted') {
+      setInstallPrompt(null)
+    }
+  }
+
+  const startNewChat = () => {
+    stopStreaming()
+    setActiveChatId(null)
+    setError('')
+    setPrompt('')
+    setSidebarOpen(false)
+    textareaRef.current?.focus()
+  }
+
+  const selectChat = (chat) => {
+    if (isStreaming) stopStreaming()
+    setActiveChatId(chat.id)
+    setSelectedMode(chat.mode || 'general')
+    if (chat.model) setResponseModel(chat.model)
+    if (chat.provider) setResponseProvider(chat.provider)
+    setError('')
+    setSidebarOpen(false)
+    autoScrollRef.current = true
+  }
+
+  const deleteChat = (e, chatId) => {
+    e.stopPropagation()
+    if (streamingChatId === chatId) stopStreaming()
+    setChats((prev) => prev.filter((c) => c.id !== chatId))
+    if (activeChatId === chatId) {
+      setActiveChatId(null)
+      setError('')
+    }
+  }
+
+  const handleModeChange = (modeId) => {
+    if (isStreaming) return
+    setSelectedMode(modeId)
+    if (activeChatId) {
+      setChats((prev) =>
+        prev.map((c) => (c.id === activeChatId ? { ...c, mode: modeId } : c))
+      )
+    }
+    setSidebarOpen(false)
+  }
+
+  const streamConversation = async ({
+    chatId,
+    assistantMsgId,
+    apiMessages,
+    modeToUse,
+  }) => {
+    const controller = new AbortController()
+    abortRef.current = controller
+    setStreamingChatId(chatId)
+    setError('')
+    autoScrollRef.current = true
+
+    let accumulated = ''
+    let usedModel = responseModel
+    let usedProvider = responseProvider
+
+    const removeEmptyPlaceholder = () => {
+      if (accumulated) return
+      setChats((prev) =>
+        prev.map((c) =>
+          c.id === chatId
+            ? { ...c, messages: c.messages.filter((m) => m.id !== assistantMsgId) }
+            : c
+        )
+      )
+    }
+
+    const updateAssistantMessage = (patch) => {
+      setChats((prev) =>
+        prev.map((c) => {
+          if (c.id !== chatId) return c
+          return {
+            ...c,
+            mode: modeToUse,
+            model: patch.model ?? c.model,
+            provider: patch.provider ?? c.provider,
+            updatedAt: Date.now(),
+            messages: c.messages.map((m) =>
+              m.id === assistantMsgId ? { ...m, ...patch } : m
+            ),
+          }
+        })
+      )
+    }
+
+    try {
+      const res = await fetch(STREAM_ENDPOINT, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          messages: apiMessages.slice(-MAX_CONTEXT_TURNS),
+          mode: modeToUse,
+        }),
+        signal: controller.signal,
+      })
+
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}))
+        const detail = Array.isArray(body?.detail)
+          ? body.detail.map((i) => i?.msg || JSON.stringify(i)).join('; ')
+          : body?.detail
+        throw new Error(detail || `Request failed: ${res.status}`)
+      }
+
+      const reader = res.body.getReader()
+      const decoder = new TextDecoder()
+      let buffer = ''
+
+      const processFrame = (frame) => {
+        if (!frame.trim()) return
+        const eventMatch = /^event: (.+)$/m.exec(frame)
+        const dataMatch = /^data: (.+)$/m.exec(frame)
+        if (!eventMatch || !dataMatch) return
+
+        const event = eventMatch[1].trim()
+        let payload
+        try {
+          payload = JSON.parse(dataMatch[1])
+        } catch {
+          return
+        }
+
+        if (event === 'model') {
+          usedModel = payload.model
+          setResponseModel(payload.model)
+          if (payload.provider) {
+            usedProvider = payload.provider
+            setResponseProvider(payload.provider)
+          }
+          updateAssistantMessage({ model: usedModel, provider: usedProvider })
+        } else if (event === 'chunk') {
+          accumulated += payload.text
+          updateAssistantMessage({ content: accumulated })
+        } else if (event === 'error') {
+          throw new Error(payload.detail || 'Generation error')
+        }
+      }
+
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) {
+          if (buffer.trim()) processFrame(buffer)
+          break
+        }
+        buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n')
+        const frames = buffer.split('\n\n')
+        buffer = frames.pop() ?? ''
+        for (const frame of frames) {
+          processFrame(frame)
+        }
+      }
+
+      removeEmptyPlaceholder()
+    } catch (err) {
+      removeEmptyPlaceholder()
+      if (err.name === 'AbortError') return
+      const msg =
+        err instanceof TypeError
+          ? 'Could not reach the backend server. Make sure FastAPI is running on port 8000.'
+          : err.message || 'Failed to generate response.'
+      setError(msg)
+    } finally {
+      setStreamingChatId(null)
+      abortRef.current = null
+    }
+  }
+
+  const sendMessage = async (overrideText) => {
+    const textToSend = (overrideText ?? prompt).trim()
+    if (!textToSend || isStreaming) return
+
+    if (!overrideText) setPrompt('')
+    setError('')
+
+    const userMsg = createChatMessage({ role: 'user', content: textToSend })
+    const assistantMsg = createChatMessage({
+      role: 'assistant',
+      model: responseModel,
+      provider: responseProvider,
+    })
+
+    let targetChatId = activeChatId
+    let conversationForApi = []
+
+    if (activeChat) {
+      conversationForApi = [
+        ...toApiMessages(activeChat.messages),
+        { role: 'user', content: textToSend },
+      ]
+      setChats((prev) =>
+        prev.map((c) =>
+          c.id === activeChatId
+            ? {
+                ...c,
+                mode: selectedMode,
+                updatedAt: Date.now(),
+                messages: [...c.messages, userMsg, assistantMsg],
+              }
+            : c
+        )
+      )
+    } else {
+      const newChat = createChatEntry({
+        title: buildChatTitle(textToSend),
+        mode: selectedMode,
+        model: responseModel,
+        provider: responseProvider,
+        messages: [userMsg, assistantMsg],
+      })
+      targetChatId = newChat.id
+      conversationForApi = [{ role: 'user', content: textToSend }]
+      setChats((prev) => [newChat, ...prev].slice(0, MAX_SAVED_CHATS))
+      setActiveChatId(targetChatId)
+    }
+
+    await streamConversation({
+      chatId: targetChatId,
+      assistantMsgId: assistantMsg.id,
+      apiMessages: conversationForApi,
+      modeToUse: selectedMode,
+    })
+  }
+
+  const handleRegenerate = async () => {
+    if (!activeChat || isStreaming) return
+    const msgs = activeChat.messages
+    if (msgs.length === 0) return
+
+    const trimmed =
+      msgs[msgs.length - 1].role === 'assistant' ? msgs.slice(0, -1) : msgs
+    if (trimmed.length === 0) return
+
+    const assistantMsg = createChatMessage({
+      role: 'assistant',
+      model: responseModel,
+      provider: responseProvider,
+    })
+
+    setChats((prev) =>
+      prev.map((c) =>
+        c.id === activeChat.id
+          ? { ...c, updatedAt: Date.now(), messages: [...trimmed, assistantMsg] }
+          : c
+      )
+    )
+
+    await streamConversation({
+      chatId: activeChat.id,
+      assistantMsgId: assistantMsg.id,
+      apiMessages: toApiMessages(trimmed),
+      modeToUse: selectedMode,
+    })
+  }
+
+  const handleSubmit = (e) => {
+    e.preventDefault()
+    sendMessage()
+  }
+
+  const handleKeyDown = (e) => {
+    if (e.nativeEvent?.isComposing) return
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault()
+      sendMessage()
+    } else if (e.key === 'Escape') {
+      if (isStreaming) stopStreaming()
+      if (sidebarOpen) setSidebarOpen(false)
+    }
+  }
+
+  const lastAssistantId = [...activeMessages]
+    .reverse()
+    .find((m) => m.role === 'assistant')?.id
+
+  return (
+    <div className="app-shell">
+      {sidebarOpen && (
+        <div
+          className="sidebar-backdrop"
+          onClick={() => setSidebarOpen(false)}
+          aria-hidden="true"
+        />
+      )}
+
+      {/* Sidebar */}
+      <aside
+        className={`sidebar ${sidebarOpen ? 'open' : ''}`}
+        aria-label="Chats and AI modes"
+      >
+        <div className="sidebar-top">
+          <div className="brand">
+            <div className="brand-icon">
+              <Terminal size={18} />
+            </div>
+            <div className="brand-text">
+              <h1 className="brand-title">AI Productivity Hub</h1>
+              <p className="brand-subtitle">Developed by Jaseel</p>
+            </div>
+          </div>
+          <button
+            type="button"
+            className="mobile-close-btn"
+            onClick={() => setSidebarOpen(false)}
+            aria-label="Close sidebar"
+          >
+            <X size={18} />
+          </button>
+        </div>
+
+        <button
+          type="button"
+          className="new-chat-btn"
+          onClick={startNewChat}
+        >
+          <Plus size={16} />
+          <span>New Chat</span>
+        </button>
+
+        <div>
+          <div className="sidebar-section-label">Mode</div>
+          <nav className="mode-list" aria-label="AI Modes">
+            {MODES.map((mode) => {
+              const Icon = mode.icon
+              return (
+                <button
+                  key={mode.id}
+                  type="button"
+                  data-mode={mode.id}
+                  className={`mode-button ${mode.id === selectedMode ? 'active' : ''}`}
+                  onClick={() => handleModeChange(mode.id)}
+                  disabled={isStreaming}
+                >
+                  <span className="mode-button-icon">
+                    <Icon size={16} />
+                  </span>
+                  <span className="mode-button-text">
+                    <span className="mode-button-title">{mode.label}</span>
+                    <span className="mode-button-desc">{mode.subtitle}</span>
+                  </span>
+                </button>
+              )
+            })}
+          </nav>
+        </div>
+
+        <div className="history-section">
+          <div className="history-header">
+            <span className="sidebar-section-label" style={{ marginBottom: 0 }}>
+              Chats
+            </span>
+            {chats.length > 0 && (
+              <button
+                type="button"
+                className="history-clear-btn"
+                onClick={() => {
+                  stopStreaming()
+                  setChats([])
+                  setActiveChatId(null)
+                }}
+              >
+                Clear all
+              </button>
+            )}
+          </div>
+          <div className="history-list">
+            {chats.length === 0 ? (
+              <p className="history-empty">No saved conversations yet.</p>
+            ) : (
+              chats.map((chat) => (
+                <div
+                  key={chat.id}
+                  role="button"
+                  tabIndex={0}
+                  className={`history-item ${chat.id === activeChatId ? 'active' : ''}`}
+                  onClick={() => selectChat(chat)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault()
+                      selectChat(chat)
+                    }
+                  }}
+                >
+                  <span className={`history-mode-dot`} data-mode={chat.mode || 'general'} />
+                  <span className="history-item-content">
+                    <span className="history-item-title">{chat.title}</span>
+                    <span className="history-item-meta">
+                      {MODES.find((m) => m.id === chat.mode)?.shortLabel || 'General'} ·{' '}
+                      {chat.messages.length} msgs
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    className="history-delete-btn"
+                    onClick={(e) => deleteChat(e, chat.id)}
+                    aria-label={`Delete ${chat.title}`}
+                    title="Delete chat"
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+
+        <div className="sidebar-footer">
+          {installPrompt && !isStandalone && (
+            <button type="button" className="install-app-btn" onClick={handleInstallApp}>
+              <Download size={15} />
+              <span>Install App</span>
+            </button>
+          )}
+          <div className="status-card">
+            <div className="status-row">
+              <span className={`status-dot ${backendStatus.state}`} />
+              <span>API Status</span>
+            </div>
+            <p className="status-detail">{backendStatus.detail}</p>
+          </div>
+        </div>
+      </aside>
+
+      {/* Main Chat App Workspace */}
+      <main className="workspace">
+        <header className="app-topbar">
+          <div className="topbar-left">
+            <button
+              type="button"
+              className="menu-toggle-btn"
+              onClick={() => setSidebarOpen(true)}
+              aria-label="Open sidebar"
+            >
+              <Menu size={19} />
+            </button>
+            <div className="workspace-mode-badge" data-mode={currentMode.id}>
+              <CurrentModeIcon size={17} />
+            </div>
+            <div className="topbar-title-group">
+              <h2 className="topbar-title">
+                {activeChat ? activeChat.title : `${currentMode.label} Chat`}
+              </h2>
+              <span className="topbar-subtitle">
+                {currentMode.label} Mode · AI Hub by Jaseel
+              </span>
+            </div>
+          </div>
+
+          <div className="topbar-right">
+            {installPrompt && !isStandalone && (
+              <button
+                type="button"
+                className="install-pill-btn"
+                onClick={handleInstallApp}
+              >
+                <Download size={13} />
+                <span>Install</span>
+              </button>
+            )}
+            <span className="model-pill">
+              <Sparkles size={12} />
+              <span>
+                {responseProvider === 'groq' ? '⚡ Groq' : '◆ Gemini'} · {responseModel}
+              </span>
+              {isStreaming && <span className="streaming-badge">live</span>}
+            </span>
+          </div>
+        </header>
+
+        {backendStatus.state === 'warn' && (
+          <div className="topbar-alert">
+            <div className="alert-banner warning" role="status">
+              <AlertCircle size={17} style={{ flexShrink: 0, marginTop: 1 }} />
+              <span>
+                No API key configured. Add <code>GROQ_API_KEY</code> (free at{' '}
+                <a href="https://console.groq.com" target="_blank" rel="noopener noreferrer">
+                  console.groq.com
+                </a>
+                ) or <code>GEMINI_API_KEY</code> in <code>backend/.env</code>, then restart the server.
+              </span>
+            </div>
+          </div>
+        )}
+
+        {/* Scrollable Thread */}
+        <div
+          className="chat-thread"
+          ref={threadRef}
+          onScroll={handleThreadScroll}
+          aria-live="polite"
+        >
+          <div className="chat-thread-inner">
+            {activeMessages.length === 0 ? (
+              <div className="welcome-screen">
+                <div className="welcome-icon" data-mode={currentMode.id}>
+                  <CurrentModeIcon size={28} />
+                </div>
+                <h2 className="welcome-title">How can I help you today?</h2>
+                <p className="welcome-sub">
+                  You&apos;re in <strong>{currentMode.label}</strong> mode — {currentMode.subtitle.toLowerCase()}.
+                  Multi-turn memory keeps context across follow-up messages.
+                </p>
+
+                <div className="starter-grid">
+                  {currentMode.starters.map((s) => (
+                    <button
+                      key={s.title}
+                      type="button"
+                      className="starter-card"
+                      onClick={() => sendMessage(s.prompt)}
+                      disabled={isStreaming}
+                    >
+                      <span className="starter-card-head">
+                        <MessageSquare size={14} />
+                        <strong>{s.title}</strong>
+                      </span>
+                      <span className="starter-card-prompt">{s.prompt}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ) : (
+              <div className="message-list">
+                {activeMessages.map((msg, idx) => (
+                  <MessageRow
+                    key={msg.id}
+                    message={msg}
+                    modeId={selectedMode}
+                    isStreamingThis={
+                      isStreaming && idx === activeMessages.length - 1 && msg.role === 'assistant'
+                    }
+                    isLastAssistant={msg.id === lastAssistantId}
+                    canRegenerate={!isStreaming}
+                    onRegenerate={handleRegenerate}
+                  />
+                ))}
+              </div>
+            )}
+          </div>
+
+          {showScrollBtn && (
+            <button
+              type="button"
+              className="scroll-bottom-btn"
+              onClick={() => scrollToBottom('smooth')}
+              aria-label="Scroll to latest message"
+            >
+              <ArrowDown size={16} />
+            </button>
+          )}
+        </div>
+
+        {/* Sticky Bottom Composer */}
+        <div className="composer-dock">
+          <div className="composer-dock-inner">
+            {error && (
+              <div className="alert-banner error" role="alert">
+                <AlertCircle size={17} style={{ flexShrink: 0, marginTop: 1 }} />
+                <span className="alert-text">{error}</span>
+                {activeMessages.length > 0 && !isStreaming && (
+                  <button
+                    type="button"
+                    className="alert-retry-btn"
+                    onClick={handleRegenerate}
+                  >
+                    <RotateCcw size={13} />
+                    Retry
+                  </button>
+                )}
+              </div>
+            )}
+
+            <form className="chat-composer" onSubmit={handleSubmit}>
+              <textarea
+                ref={textareaRef}
+                rows={1}
+                className="chat-textarea"
+                value={prompt}
+                onChange={(e) => setPrompt(e.target.value)}
+                onKeyDown={handleKeyDown}
+                placeholder={currentMode.placeholder}
+                aria-label="Message input"
+                disabled={isStreaming}
+              />
+              <div className="chat-composer-actions">
+                {isStreaming ? (
+                  <button
+                    type="button"
+                    className="composer-circle-btn stop"
+                    onClick={stopStreaming}
+                    aria-label="Stop generating"
+                    title="Stop generating"
+                  >
+                    <Square size={14} fill="currentColor" />
+                  </button>
+                ) : (
+                  <button
+                    type="submit"
+                    className="composer-circle-btn send"
+                    disabled={!prompt.trim()}
+                    aria-label="Send message"
+                    title="Send message"
+                  >
+                    <ArrowUp size={17} strokeWidth={2.4} />
+                  </button>
+                )}
+              </div>
+            </form>
+
+            <div className="composer-caption">
+              <span>
+                <kbd>Enter</kbd> to send · <kbd>Shift</kbd> + <kbd>Enter</kbd> for new line
+              </span>
+              <span>Built by Jaseel</span>
+            </div>
+          </div>
+        </div>
+      </main>
+    </div>
+  )
+}
