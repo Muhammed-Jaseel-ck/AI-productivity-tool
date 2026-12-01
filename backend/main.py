@@ -39,8 +39,8 @@ GROQ_MODELS = [
 
 GEMINI_MODELS = [
     "gemini-3.5-flash-lite",
-    "gemini-3.6-flash",
     "gemini-3.1-flash-lite",
+    "gemini-3.6-flash",
     "gemini-3.5-flash",
     "gemini-3.7-flash",
     "gemini-3.8-flash",
@@ -214,7 +214,8 @@ def _get_gemini_client(key: str):
                 genai.Client(
                     api_key=key,
                     http_options=types.HttpOptions(
-                        retry_options=types.HttpRetryOptions(attempts=1)
+                        timeout=12000,
+                        retry_options=types.HttpRetryOptions(attempts=1),
                     ),
                 ),
             )

@@ -47,8 +47,8 @@ const DEFAULT_MODEL_CATALOG = {
   groq: ['qwen/qwen3.8-27b', 'openai/gpt-oss-120b', 'openai/gpt-oss-20b'],
   gemini: [
     'gemini-3.5-flash-lite',
-    'gemini-3.6-flash',
     'gemini-3.1-flash-lite',
+    'gemini-3.6-flash',
     'gemini-3.5-flash',
   ],
 }
@@ -58,8 +58,8 @@ const MODEL_LABELS = {
   'openai/gpt-oss-120b': 'GPT-OSS 120B',
   'openai/gpt-oss-20b': 'GPT-OSS 20B',
   'gemini-3.5-flash-lite': 'Gemini 3.5 Flash Lite (Fastest)',
+  'gemini-3.1-flash-lite': 'Gemini 3.1 Flash Lite (Fast)',
   'gemini-3.6-flash': 'Gemini 3.6 Flash',
-  'gemini-3.1-flash-lite': 'Gemini 3.1 Flash Lite',
   'gemini-3.5-flash': 'Gemini 3.5 Flash',
 }
 
