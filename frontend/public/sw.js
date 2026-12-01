@@ -1,4 +1,4 @@
-const CACHE_NAME = 'ai-hub-shell-v1'
+const CACHE_NAME = 'ai-hub-shell-v2'
 const APP_SHELL = [
   '/',
   '/index.html',
@@ -40,10 +40,16 @@ self.addEventListener('fetch', (event) => {
 
   event.respondWith(
     fetch(request)
-      .then((response) => {
+      .then(async (response) => {
         if (response && response.ok && response.type === 'basic') {
           const clone = response.clone()
           caches.open(CACHE_NAME).then((cache) => cache.put(request, clone))
+          return response
+        }
+        // If Render returns a 502/503 boot page on app open, serve cached shell while UI wakes server
+        if (request.mode === 'navigate' && response.status >= 500) {
+          const cachedShell = await caches.match('/index.html')
+          if (cachedShell) return cachedShell
         }
         return response
       })

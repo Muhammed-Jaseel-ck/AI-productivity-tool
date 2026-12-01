@@ -383,7 +383,19 @@ def _generate_events(
 
         if error_payload and gemini_key and not emitted_chunks:
             yield ("info", {"message": "Switching to Gemini fallback…"})
-            yield from _iter_gemini_events(messages, mode)
+            for event, data in _iter_gemini_events(messages, mode):
+                if event == "error":
+                    groq_detail = error_payload.get("detail", "Groq unavailable")
+                    gemini_detail = data.get("detail", "Gemini unavailable")
+                    yield (
+                        "error",
+                        {
+                            "code": data.get("code", 503),
+                            "detail": f"Groq failed ({groq_detail}); Gemini fallback failed ({gemini_detail})",
+                        },
+                    )
+                    return
+                yield (event, data)
             return
 
         if error_payload:

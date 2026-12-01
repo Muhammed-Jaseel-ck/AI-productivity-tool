@@ -149,6 +149,24 @@ function extractTextFromChildren(node) {
   return ''
 }
 
+function waitWithAbort(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'))
+      return
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    function onAbort() {
+      clearTimeout(timer)
+      reject(new DOMException('Aborted', 'AbortError'))
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
 function CodeBlock({ className, children, ...props }) {
   const [copied, setCopied] = useState(false)
   const languageMatch = /language-([\w-]+)/.exec(className || '')
@@ -248,7 +266,7 @@ function MessageRow({
           <div className="loading-state">
             <div className="loading-title">
               <Loader2 size={16} className="spin" />
-              <span>Thinking in {modeMeta.label} mode…</span>
+              <span>{message.statusText || `Thinking in ${modeMeta.label} mode…`}</span>
             </div>
             <div className="skeleton-line" style={{ width: '78%' }} />
             <div className="skeleton-line" style={{ width: '56%' }} />
@@ -334,13 +352,29 @@ export default function App() {
     }
   }, [])
 
-  // Health check on startup & focus
+  // Health check on startup, focus, and automatic recovery while waking/offline
   useEffect(() => {
     let cancelled = false
+    let retryTimer = null
+    let inFlightController = null
+
     async function checkHealth() {
+      if (cancelled) return
+      clearTimeout(retryTimer)
+      inFlightController?.abort()
+      const controller = new AbortController()
+      inFlightController = controller
+      const timeoutId = setTimeout(() => controller.abort(), 12000)
+
       try {
-        const res = await fetch(HEALTH_ENDPOINT)
-        if (!res.ok) throw new Error(`HTTP ${res.status}`)
+        const res = await fetch(HEALTH_ENDPOINT, {
+          cache: 'no-store',
+          signal: controller.signal,
+        })
+        const contentType = res.headers.get('content-type') || ''
+        if (!res.ok || !contentType.includes('application/json')) {
+          throw new Error(`HTTP ${res.status}`)
+        }
         const data = await res.json()
         if (cancelled) return
         if (data.model) setResponseModel(data.model)
@@ -357,19 +391,25 @@ export default function App() {
       } catch {
         if (!cancelled) {
           setBackendStatus({
-            state: 'offline',
+            state: USE_LOCAL_BACKEND_ORIGIN ? 'offline' : 'waking',
             detail: USE_LOCAL_BACKEND_ORIGIN
               ? 'Offline · Run uvicorn main:app on port 8000'
-              : 'Offline · Server starting or unreachable',
+              : 'Waking up cloud server… (auto-retrying)',
           })
+          retryTimer = setTimeout(checkHealth, USE_LOCAL_BACKEND_ORIGIN ? 5000 : 4000)
         }
+      } finally {
+        clearTimeout(timeoutId)
       }
     }
+
     checkHealth()
     const onFocus = () => checkHealth()
     window.addEventListener('focus', onFocus)
     return () => {
       cancelled = true
+      clearTimeout(retryTimer)
+      inFlightController?.abort()
       window.removeEventListener('focus', onFocus)
     }
   }, [])
@@ -510,23 +550,52 @@ export default function App() {
     }
 
     try {
-      const res = await fetch(STREAM_ENDPOINT, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          messages: apiMessages.slice(-MAX_CONTEXT_TURNS),
-          mode: modeToUse,
-        }),
-        signal: controller.signal,
-      })
+      const wakeStatuses = new Set([502, 503, 504])
+      const maxAttempts = USE_LOCAL_BACKEND_ORIGIN ? 1 : 4
+      let res = null
+
+      for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+        try {
+          res = await fetch(STREAM_ENDPOINT, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              messages: apiMessages.slice(-MAX_CONTEXT_TURNS),
+              mode: modeToUse,
+            }),
+            signal: controller.signal,
+          })
+
+          if (res.ok || !wakeStatuses.has(res.status) || attempt === maxAttempts) {
+            break
+          }
+        } catch (fetchErr) {
+          if (fetchErr.name === 'AbortError' || attempt === maxAttempts) {
+            throw fetchErr
+          }
+        }
+
+        updateAssistantMessage({
+          statusText: `Waking up server (${attempt}/${maxAttempts - 1})…`,
+        })
+        await waitWithAbort(4000, controller.signal)
+      }
 
       if (!res.ok) {
-        const body = await res.json().catch(() => ({}))
+        const contentType = res.headers.get('content-type') || ''
+        const body = contentType.includes('application/json')
+          ? await res.json().catch(() => ({}))
+          : {}
         const detail = Array.isArray(body?.detail)
           ? body.detail.map((i) => i?.msg || JSON.stringify(i)).join('; ')
           : body?.detail
+        if (!detail && wakeStatuses.has(res.status) && !USE_LOCAL_BACKEND_ORIGIN) {
+          throw new Error('Server is still waking up on Render — tap Retry in a few seconds.')
+        }
         throw new Error(detail || `Request failed: ${res.status}`)
       }
+
+      updateAssistantMessage({ statusText: '' })
 
       const reader = res.body.getReader()
       const decoder = new TextDecoder()
@@ -582,7 +651,9 @@ export default function App() {
       if (err.name === 'AbortError') return
       const msg =
         err instanceof TypeError
-          ? 'Could not reach the backend server. Make sure FastAPI is running on port 8000.'
+          ? USE_LOCAL_BACKEND_ORIGIN
+            ? 'Could not reach the backend server. Make sure FastAPI is running on port 8000.'
+            : 'Server is waking up or unreachable — tap Retry in a few seconds.'
           : err.message || 'Failed to generate response.'
       setError(msg)
     } finally {
