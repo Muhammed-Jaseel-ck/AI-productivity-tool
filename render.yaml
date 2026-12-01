@@ -3,6 +3,8 @@ services:
     name: ai-productivity-hub
     runtime: docker
     plan: free
+    branch: main
+    autoDeployTrigger: commit
     dockerfilePath: ./Dockerfile
     healthCheckPath: /api/health
     envVars:

@@ -245,7 +245,13 @@ def _iter_groq_events(
 
     key = _groq_key()
     if not key:
-        yield ("error", {"code": 503, "detail": "GROQ_API_KEY not set. Add it in backend/.env"})
+        yield (
+            "error",
+            {
+                "code": 503,
+                "detail": "GROQ_API_KEY is not set. Add it in backend/.env or your host Environment settings.",
+            },
+        )
         return
 
     client = _get_groq_client(key)
@@ -331,7 +337,13 @@ def _iter_gemini_events(
 
     key = _gemini_key()
     if not key:
-        yield ("error", {"code": 503, "detail": "GEMINI_API_KEY not set in backend/.env"})
+        yield (
+            "error",
+            {
+                "code": 503,
+                "detail": "GEMINI_API_KEY is not set. Add it in backend/.env or your host Environment settings.",
+            },
+        )
         return
 
     client = _get_gemini_client(key)

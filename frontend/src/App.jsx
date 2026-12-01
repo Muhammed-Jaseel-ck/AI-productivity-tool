@@ -167,7 +167,9 @@ function loadSavedChats() {
     const raw = localStorage.getItem(STORAGE_KEY)
     if (!raw) return []
     const parsed = JSON.parse(raw)
-    return Array.isArray(parsed) ? parsed : []
+    return Array.isArray(parsed)
+      ? parsed.filter((c) => c && typeof c.id === 'string' && Array.isArray(c.messages))
+      : []
   } catch {
     return []
   }
