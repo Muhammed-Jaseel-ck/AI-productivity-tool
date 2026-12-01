@@ -528,17 +528,40 @@
   cursor: pointer;
 }
 
-.model-pill {
+.model-select-wrap {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 5px 11px;
+  padding: 4px 10px;
   border-radius: 999px;
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
   color: var(--text-secondary);
   font-size: 12px;
   font-weight: 500;
+}
+
+.model-select {
+  appearance: auto;
+  background: transparent;
+  border: none;
+  outline: none;
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  max-width: 195px;
+}
+
+.model-select option {
+  background: #131823;
+  color: #f1f5f9;
+}
+
+.model-select:disabled {
+  opacity: 0.65;
+  cursor: not-allowed;
 }
 
 .provider-switcher {
@@ -557,7 +580,7 @@
   color: var(--text-secondary);
   font-size: 11.5px;
   font-weight: 600;
-  padding: 4px 9px;
+  padding: 4px 10px;
   border-radius: 999px;
   cursor: pointer;
   white-space: nowrap;
@@ -581,11 +604,6 @@
 .provider-switch-btn.active[data-provider='gemini'] {
   background: rgba(167, 139, 250, 0.22);
   color: #ddd6fe;
-}
-
-.provider-switch-btn.active[data-provider='auto'] {
-  background: rgba(52, 211, 153, 0.18);
-  color: #6ee7b7;
 }
 
 .streaming-badge {
@@ -1280,14 +1298,30 @@
   }
 }
 
+@media (max-width: 720px) {
+  .app-topbar {
+    height: auto;
+    min-height: 54px;
+    padding: 8px 14px;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .topbar-right {
+    width: 100%;
+    justify-content: space-between;
+  }
+}
+
 @media (max-width: 540px) {
-  .model-pill {
-    display: none;
+  .model-select {
+    max-width: 150px;
+    font-size: 11.5px;
   }
 
   .provider-switch-btn {
     font-size: 11px;
-    padding: 4px 7px;
+    padding: 4px 8px;
   }
 
   .composer-caption {

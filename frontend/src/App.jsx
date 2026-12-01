@@ -38,15 +38,34 @@ const MAX_SAVED_CHATS = 30
 const MAX_CONTEXT_TURNS = 30
 
 const PROVIDERS = [
-  { id: 'groq', label: '⚡ Groq', title: 'Groq LPU (fastest)' },
+  { id: 'groq', label: '⚡ Groq', title: 'Groq LPU' },
   { id: 'gemini', label: '◆ Gemini', title: 'Google Gemini' },
-  { id: 'auto', label: 'Auto', title: 'Groq with Gemini fallback' },
 ]
 
-function resolvePreviewProvider(providerId, availableProviders) {
-  if (providerId === 'gemini') return 'gemini'
-  if (providerId === 'groq') return 'groq'
-  return availableProviders.groq ? 'groq' : 'gemini'
+const DEFAULT_MODEL_CATALOG = {
+  groq: ['qwen/qwen3.8-27b', 'openai/gpt-oss-120b', 'openai/gpt-oss-20b'],
+  gemini: [
+    'gemini-3.5-flash-lite',
+    'gemini-3.6-flash',
+    'gemini-3.1-flash-lite',
+    'gemini-3.5-flash',
+  ],
+}
+
+const MODEL_LABELS = {
+  'qwen/qwen3.8-27b': 'Qwen 3.8 27B (Fastest)',
+  'openai/gpt-oss-120b': 'GPT-OSS 120B',
+  'openai/gpt-oss-20b': 'GPT-OSS 20B',
+  'gemini-3.5-flash-lite': 'Gemini 3.5 Flash Lite (Fastest)',
+  'gemini-3.6-flash': 'Gemini 3.6 Flash',
+  'gemini-3.1-flash-lite': 'Gemini 3.1 Flash Lite',
+  'gemini-3.5-flash': 'Gemini 3.5 Flash',
+}
+
+function normalizeProvider(raw, fallbackProvider) {
+  if (raw === 'groq' || raw === 'gemini') return raw
+  if (fallbackProvider === 'gemini') return 'gemini'
+  return 'groq'
 }
 
 const MODES = [
@@ -115,14 +134,23 @@ function createChatMessage({ role, content = '', model, provider }) {
   }
 }
 
-function createChatEntry({ title, mode, model, provider, providerPreference, messages }) {
+function createChatEntry({
+  title,
+  mode,
+  model,
+  provider,
+  providerPreference,
+  modelPreference,
+  messages,
+}) {
   return {
     id: makeId('chat'),
     title,
     mode,
     model,
     provider,
-    providerPreference: providerPreference || 'auto',
+    providerPreference: normalizeProvider(providerPreference, provider),
+    modelPreference: modelPreference || model,
     updatedAt: Date.now(),
     messages,
   }
@@ -314,16 +342,15 @@ export default function App() {
   const [chats, setChats] = useState(loadSavedChats)
   const [activeChatId, setActiveChatId] = useState(null)
   const [selectedMode, setSelectedMode] = useState('general')
-  const [selectedProvider, setSelectedProvider] = useState('auto')
+  const [selectedProvider, setSelectedProvider] = useState('groq')
+  const [selectedModels, setSelectedModels] = useState({
+    groq: DEFAULT_MODEL_CATALOG.groq[0],
+    gemini: DEFAULT_MODEL_CATALOG.gemini[0],
+  })
+  const [modelCatalog, setModelCatalog] = useState(DEFAULT_MODEL_CATALOG)
   const [prompt, setPrompt] = useState('')
   const [streamingChatId, setStreamingChatId] = useState(null)
-  const [responseModel, setResponseModel] = useState('qwen/qwen3.8-27b')
-  const [responseProvider, setResponseProvider] = useState('groq')
   const [availableProviders, setAvailableProviders] = useState({ groq: true, gemini: true })
-  const [providerModels, setProviderModels] = useState({
-    groq: 'qwen/qwen3.8-27b',
-    gemini: 'gemini-3.5-flash-lite',
-  })
   const [error, setError] = useState('')
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [showScrollBtn, setShowScrollBtn] = useState(false)
@@ -340,6 +367,12 @@ export default function App() {
   const threadRef = useRef(null)
   const textareaRef = useRef(null)
   const autoScrollRef = useRef(true)
+  const userPickedProviderRef = useRef(false)
+
+  const currentCatalog = modelCatalog[selectedProvider] || DEFAULT_MODEL_CATALOG[selectedProvider]
+  const activeModel = currentCatalog.includes(selectedModels[selectedProvider])
+    ? selectedModels[selectedProvider]
+    : currentCatalog[0]
 
   const isStreaming = Boolean(streamingChatId)
   const activeChat = chats.find((c) => c.id === activeChatId) || null
@@ -400,17 +433,19 @@ export default function App() {
           groq: Boolean(data.groq_configured),
           gemini: Boolean(data.gemini_configured),
         })
-        setProviderModels({
-          groq: data.groq_model || 'qwen/qwen3.8-27b',
-          gemini: data.gemini_model || 'gemini-3.5-flash-lite',
-        })
-        setSelectedProvider((currentChoice) => {
-          if (currentChoice === 'auto') {
-            if (data.model) setResponseModel(data.model)
-            if (data.provider) setResponseProvider(data.provider)
-          }
-          return currentChoice
-        })
+        if (data.available_models?.groq?.length || data.available_models?.gemini?.length) {
+          setModelCatalog({
+            groq: data.available_models.groq?.length
+              ? data.available_models.groq
+              : DEFAULT_MODEL_CATALOG.groq,
+            gemini: data.available_models.gemini?.length
+              ? data.available_models.gemini
+              : DEFAULT_MODEL_CATALOG.gemini,
+          })
+        }
+        if (!userPickedProviderRef.current && !data.groq_configured && data.gemini_configured) {
+          setSelectedProvider('gemini')
+        }
         const configured = data.groq_configured || data.gemini_configured
         setBackendStatus(
           configured
@@ -506,11 +541,17 @@ export default function App() {
 
   const selectChat = (chat) => {
     if (isStreaming) stopStreaming()
+    const prov = normalizeProvider(chat.providerPreference, chat.provider)
+    const candidateModel = chat.modelPreference || chat.model
+    const allowedModels = modelCatalog[prov] || DEFAULT_MODEL_CATALOG[prov]
+
+    userPickedProviderRef.current = true
     setActiveChatId(chat.id)
     setSelectedMode(chat.mode || 'general')
-    setSelectedProvider(chat.providerPreference || 'auto')
-    if (chat.model) setResponseModel(chat.model)
-    if (chat.provider) setResponseProvider(chat.provider)
+    setSelectedProvider(prov)
+    if (candidateModel && allowedModels.includes(candidateModel)) {
+      setSelectedModels((prev) => ({ ...prev, [prov]: candidateModel }))
+    }
     setError('')
     setSidebarOpen(false)
     autoScrollRef.current = true
@@ -539,15 +580,33 @@ export default function App() {
 
   const handleProviderChange = (providerId) => {
     if (isStreaming) return
+    userPickedProviderRef.current = true
     setSelectedProvider(providerId)
     setError('')
-    const previewProvider = resolvePreviewProvider(providerId, availableProviders)
-    setResponseProvider(previewProvider)
-    setResponseModel(providerModels[previewProvider] || 'qwen/qwen3.8-27b')
+    const nextCatalog = modelCatalog[providerId] || DEFAULT_MODEL_CATALOG[providerId]
+    const nextModel = nextCatalog.includes(selectedModels[providerId])
+      ? selectedModels[providerId]
+      : nextCatalog[0]
     if (activeChatId) {
       setChats((prev) =>
         prev.map((c) =>
-          c.id === activeChatId ? { ...c, providerPreference: providerId } : c
+          c.id === activeChatId
+            ? { ...c, providerPreference: providerId, modelPreference: nextModel }
+            : c
+        )
+      )
+    }
+  }
+
+  const handleModelChange = (modelId) => {
+    if (isStreaming) return
+    userPickedProviderRef.current = true
+    setSelectedModels((prev) => ({ ...prev, [selectedProvider]: modelId }))
+    setError('')
+    if (activeChatId) {
+      setChats((prev) =>
+        prev.map((c) =>
+          c.id === activeChatId ? { ...c, modelPreference: modelId } : c
         )
       )
     }
@@ -559,6 +618,7 @@ export default function App() {
     apiMessages,
     modeToUse,
     providerToUse,
+    modelToUse,
   }) => {
     const controller = new AbortController()
     abortRef.current = controller
@@ -566,10 +626,9 @@ export default function App() {
     setError('')
     autoScrollRef.current = true
 
-    const initialProvider = resolvePreviewProvider(providerToUse, availableProviders)
     let accumulated = ''
-    let usedModel = providerModels[initialProvider] || responseModel
-    let usedProvider = initialProvider
+    let usedModel = modelToUse
+    let usedProvider = providerToUse
 
     const removeEmptyPlaceholder = () => {
       if (accumulated) return
@@ -614,6 +673,7 @@ export default function App() {
               messages: apiMessages.slice(-MAX_CONTEXT_TURNS),
               mode: modeToUse,
               provider: providerToUse,
+              model: modelToUse,
             }),
             signal: controller.signal,
           })
@@ -669,11 +729,7 @@ export default function App() {
 
         if (event === 'model') {
           usedModel = payload.model
-          setResponseModel(payload.model)
-          if (payload.provider) {
-            usedProvider = payload.provider
-            setResponseProvider(payload.provider)
-          }
+          if (payload.provider) usedProvider = payload.provider
           updateAssistantMessage({ model: usedModel, provider: usedProvider })
         } else if (event === 'chunk') {
           accumulated += payload.text
@@ -721,14 +777,11 @@ export default function App() {
     if (!overrideText) setPrompt('')
     setError('')
 
-    const previewProvider = resolvePreviewProvider(selectedProvider, availableProviders)
-    const previewModel = providerModels[previewProvider] || responseModel
-
     const userMsg = createChatMessage({ role: 'user', content: textToSend })
     const assistantMsg = createChatMessage({
       role: 'assistant',
-      model: previewModel,
-      provider: previewProvider,
+      model: activeModel,
+      provider: selectedProvider,
     })
 
     let targetChatId = activeChatId
@@ -746,6 +799,7 @@ export default function App() {
                 ...c,
                 mode: selectedMode,
                 providerPreference: selectedProvider,
+                modelPreference: activeModel,
                 updatedAt: Date.now(),
                 messages: [...c.messages, userMsg, assistantMsg],
               }
@@ -756,9 +810,10 @@ export default function App() {
       const newChat = createChatEntry({
         title: buildChatTitle(textToSend),
         mode: selectedMode,
-        model: previewModel,
-        provider: previewProvider,
+        model: activeModel,
+        provider: selectedProvider,
         providerPreference: selectedProvider,
+        modelPreference: activeModel,
         messages: [userMsg, assistantMsg],
       })
       targetChatId = newChat.id
@@ -773,6 +828,7 @@ export default function App() {
       apiMessages: conversationForApi,
       modeToUse: selectedMode,
       providerToUse: selectedProvider,
+      modelToUse: activeModel,
     })
   }
 
@@ -785,13 +841,10 @@ export default function App() {
       msgs[msgs.length - 1].role === 'assistant' ? msgs.slice(0, -1) : msgs
     if (trimmed.length === 0) return
 
-    const previewProvider = resolvePreviewProvider(selectedProvider, availableProviders)
-    const previewModel = providerModels[previewProvider] || responseModel
-
     const assistantMsg = createChatMessage({
       role: 'assistant',
-      model: previewModel,
-      provider: previewProvider,
+      model: activeModel,
+      provider: selectedProvider,
     })
 
     setChats((prev) =>
@@ -800,6 +853,7 @@ export default function App() {
           ? {
               ...c,
               providerPreference: selectedProvider,
+              modelPreference: activeModel,
               updatedAt: Date.now(),
               messages: [...trimmed, assistantMsg],
             }
@@ -813,6 +867,7 @@ export default function App() {
       apiMessages: toApiMessages(trimmed),
       modeToUse: selectedMode,
       providerToUse: selectedProvider,
+      modelToUse: activeModel,
     })
   }
 
@@ -1035,13 +1090,22 @@ export default function App() {
                 </button>
               ))}
             </div>
-            <span className="model-pill">
+            <label className="model-select-wrap" aria-label="Select AI model">
               <Sparkles size={12} />
-              <span>
-                {responseProvider === 'groq' ? '⚡ Groq' : '◆ Gemini'} · {responseModel}
-              </span>
+              <select
+                className="model-select"
+                value={activeModel}
+                onChange={(e) => handleModelChange(e.target.value)}
+                disabled={isStreaming}
+              >
+                {currentCatalog.map((m) => (
+                  <option key={m} value={m}>
+                    {MODEL_LABELS[m] || m}
+                  </option>
+                ))}
+              </select>
               {isStreaming && <span className="streaming-badge">live</span>}
-            </span>
+            </label>
           </div>
         </header>
 

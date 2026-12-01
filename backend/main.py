@@ -39,12 +39,17 @@ GROQ_MODELS = [
 
 GEMINI_MODELS = [
     "gemini-3.5-flash-lite",
+    "gemini-3.6-flash",
     "gemini-3.1-flash-lite",
     "gemini-3.5-flash",
-    "gemini-3.6-flash",
     "gemini-3.7-flash",
     "gemini-3.8-flash",
 ]
+
+SELECTABLE_MODELS = {
+    "groq": GROQ_MODELS,
+    "gemini": GEMINI_MODELS[:4],
+}
 
 GROQ_RETRYABLE = {404, 408, 429, 500, 502, 503, 504}
 GEMINI_RETRYABLE = {404, 408, 429, 500, 502, 503, 504}
@@ -118,13 +123,30 @@ class GenerateRequest(BaseModel):
     messages: list[ChatMessage] | None = Field(default=None, max_length=60)
     mode: Literal["general", "study", "coding"] = "general"
     provider: ProviderChoice = "auto"
+    model: str | None = Field(default=None, max_length=120)
 
     @model_validator(mode="after")
     def validate_input(self) -> "GenerateRequest":
         cleaned_prompt = self.prompt.strip() if isinstance(self.prompt, str) else ""
         self.prompt = cleaned_prompt or None
+        cleaned_model = self.model.strip() if isinstance(self.model, str) else ""
+        self.model = cleaned_model or None
+
         if not self.prompt and not self.messages:
             raise ValueError("Either 'prompt' or non-empty 'messages' must be provided.")
+
+        if self.model:
+            is_gemini_model = self.model in GEMINI_MODELS or self.model.startswith("gemini-")
+            is_groq_model = self.model in GROQ_MODELS
+            if self.provider == "groq" and is_gemini_model:
+                raise ValueError("Gemini models cannot be used with the Groq provider.")
+            if self.provider == "gemini" and is_groq_model:
+                raise ValueError("Groq models cannot be used with the Gemini provider.")
+            if self.provider == "auto":
+                if is_gemini_model:
+                    self.provider = "gemini"
+                elif is_groq_model:
+                    self.provider = "groq"
         return self
 
     def resolved_messages(self) -> list[dict[str, str]]:
@@ -214,7 +236,9 @@ def _normalize_status_code(raw_code: object, default: int = 502) -> int:
 # Provider: Groq
 # ---------------------------------------------------------------------------
 def _iter_groq_events(
-    messages: list[dict[str, str]], mode: str
+    messages: list[dict[str, str]],
+    mode: str,
+    model_override: str | None = None,
 ) -> Generator[tuple[str, dict[str, object]], None, None]:
     """Stream events from Groq's LPU-accelerated chat completions API."""
     from groq import APIConnectionError, APIError, APIStatusError, APITimeoutError
@@ -227,8 +251,9 @@ def _iter_groq_events(
     client = _get_groq_client(key)
     last_error = ""
     api_messages = [{"role": "system", "content": _system_instruction(mode)}, *messages]
+    candidate_models = [model_override] if model_override else GROQ_MODELS
 
-    for model in GROQ_MODELS:
+    for model in candidate_models:
         yielded = False
         stream = None
         try:
@@ -297,9 +322,11 @@ def _iter_groq_events(
 # Provider: Gemini (fallback)
 # ---------------------------------------------------------------------------
 def _iter_gemini_events(
-    messages: list[dict[str, str]], mode: str
+    messages: list[dict[str, str]],
+    mode: str,
+    model_override: str | None = None,
 ) -> Generator[tuple[str, dict[str, object]], None, None]:
-    """Stream events from Google Gemini as fallback."""
+    """Stream events from Google Gemini as fallback or direct provider."""
     from google.genai import errors as genai_errors, types
 
     key = _gemini_key()
@@ -319,8 +346,9 @@ def _iter_gemini_events(
         for msg in messages
     ]
     last_error = ""
+    candidate_models = [model_override] if model_override else GEMINI_MODELS
 
-    for model in GEMINI_MODELS:
+    for model in candidate_models:
         yielded = False
         try:
             for chunk in client.models.generate_content_stream(
@@ -368,13 +396,14 @@ def _generate_events(
     messages: list[dict[str, str]],
     mode: str,
     provider: ProviderChoice = "auto",
+    model_override: str | None = None,
 ) -> Generator[tuple[str, dict[str, object]], None, None]:
     """Yield generation events using the chosen provider (or Groq -> Gemini in auto mode)."""
     if provider == "groq":
-        yield from _iter_groq_events(messages, mode)
+        yield from _iter_groq_events(messages, mode, model_override)
         return
     if provider == "gemini":
-        yield from _iter_gemini_events(messages, mode)
+        yield from _iter_gemini_events(messages, mode, model_override)
         return
 
     groq_key = _groq_key()
@@ -445,6 +474,7 @@ def health_check() -> dict[str, object]:
         "model": model,
         "groq_model": GROQ_MODELS[0],
         "gemini_model": GEMINI_MODELS[0],
+        "available_models": SELECTABLE_MODELS,
         "developer": "Jaseel",
         "groq_configured": groq_ok,
         "gemini_configured": gemini_ok,
@@ -461,7 +491,7 @@ def generate(payload: GenerateRequest) -> GenerateResponse:
     )
 
     for event, data in _generate_events(
-        payload.resolved_messages(), payload.mode, payload.provider
+        payload.resolved_messages(), payload.mode, payload.provider, payload.model
     ):
         if event == "model":
             model = str(data.get("model", ""))
@@ -479,18 +509,20 @@ def generate(payload: GenerateRequest) -> GenerateResponse:
     return GenerateResponse(
         response="".join(chunks),
         mode=payload.mode,
-        model=model or default_model,
+        model=model or payload.model or default_model,
         provider=used_provider,
     )
 
 
 @app.post("/api/generate/stream")
 def generate_stream(payload: GenerateRequest) -> StreamingResponse:
-    """Stream a response as SSE using the selected provider (or Groq -> Gemini fallback)."""
+    """Stream a response as SSE using the selected provider/model."""
     messages = payload.resolved_messages()
 
     def event_stream() -> Generator[str, None, None]:
-        for event, data in _generate_events(messages, payload.mode, payload.provider):
+        for event, data in _generate_events(
+            messages, payload.mode, payload.provider, payload.model
+        ):
             yield _sse(event, data)
 
     return StreamingResponse(
