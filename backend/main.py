@@ -124,6 +124,7 @@ class GenerateRequest(BaseModel):
     mode: Literal["general", "study", "coding"] = "general"
     provider: ProviderChoice = "auto"
     model: str | None = Field(default=None, max_length=120)
+    api_key: str | None = Field(default=None, max_length=300)
 
     @model_validator(mode="after")
     def validate_input(self) -> "GenerateRequest":
@@ -131,6 +132,8 @@ class GenerateRequest(BaseModel):
         self.prompt = cleaned_prompt or None
         cleaned_model = self.model.strip() if isinstance(self.model, str) else ""
         self.model = cleaned_model or None
+        cleaned_key = self.api_key.strip() if isinstance(self.api_key, str) else ""
+        self.api_key = cleaned_key or None
 
         if not self.prompt and not self.messages:
             raise ValueError("Either 'prompt' or non-empty 'messages' must be provided.")
@@ -232,6 +235,12 @@ def _normalize_status_code(raw_code: object, default: int = 502) -> int:
     return default
 
 
+def _candidate_models(default_models: list[str], model_override: str | None) -> list[str]:
+    if not model_override:
+        return default_models
+    return [model_override, *(m for m in default_models if m != model_override)]
+
+
 # ---------------------------------------------------------------------------
 # Provider: Groq
 # ---------------------------------------------------------------------------
@@ -239,11 +248,12 @@ def _iter_groq_events(
     messages: list[dict[str, str]],
     mode: str,
     model_override: str | None = None,
+    api_key_override: str | None = None,
 ) -> Generator[tuple[str, dict[str, object]], None, None]:
     """Stream events from Groq's LPU-accelerated chat completions API."""
     from groq import APIConnectionError, APIError, APIStatusError, APITimeoutError
 
-    key = _groq_key()
+    key = api_key_override or _groq_key()
     if not key:
         yield (
             "error",
@@ -257,7 +267,7 @@ def _iter_groq_events(
     client = _get_groq_client(key)
     last_error = ""
     api_messages = [{"role": "system", "content": _system_instruction(mode)}, *messages]
-    candidate_models = [model_override] if model_override else GROQ_MODELS
+    candidate_models = _candidate_models(GROQ_MODELS, model_override)
 
     for model in candidate_models:
         yielded = False
@@ -331,11 +341,12 @@ def _iter_gemini_events(
     messages: list[dict[str, str]],
     mode: str,
     model_override: str | None = None,
+    api_key_override: str | None = None,
 ) -> Generator[tuple[str, dict[str, object]], None, None]:
     """Stream events from Google Gemini as fallback or direct provider."""
     from google.genai import errors as genai_errors, types
 
-    key = _gemini_key()
+    key = api_key_override or _gemini_key()
     if not key:
         yield (
             "error",
@@ -358,7 +369,7 @@ def _iter_gemini_events(
         for msg in messages
     ]
     last_error = ""
-    candidate_models = [model_override] if model_override else GEMINI_MODELS
+    candidate_models = _candidate_models(GEMINI_MODELS, model_override)
 
     for model in candidate_models:
         yielded = False
@@ -384,8 +395,9 @@ def _iter_gemini_events(
             if yielded:
                 yield ("error", {"code": code, "detail": f"Gemini stream interrupted: {last_error}"})
                 return
-            if code in {401, 403}:
-                yield ("error", {"code": code, "detail": "Invalid or unauthorized GEMINI_API_KEY in backend/.env."})
+            low = last_error.lower()
+            if code in {401, 403} or "api key" in low or "api_key" in low:
+                yield ("error", {"code": 401, "detail": "Invalid or unauthorized GEMINI_API_KEY."})
                 return
             if code in GEMINI_RETRYABLE:
                 continue
@@ -409,13 +421,14 @@ def _generate_events(
     mode: str,
     provider: ProviderChoice = "auto",
     model_override: str | None = None,
+    api_key_override: str | None = None,
 ) -> Generator[tuple[str, dict[str, object]], None, None]:
     """Yield generation events using the chosen provider (or Groq -> Gemini in auto mode)."""
     if provider == "groq":
-        yield from _iter_groq_events(messages, mode, model_override)
+        yield from _iter_groq_events(messages, mode, model_override, api_key_override)
         return
     if provider == "gemini":
-        yield from _iter_gemini_events(messages, mode, model_override)
+        yield from _iter_gemini_events(messages, mode, model_override, api_key_override)
         return
 
     groq_key = _groq_key()
@@ -503,7 +516,11 @@ def generate(payload: GenerateRequest) -> GenerateResponse:
     )
 
     for event, data in _generate_events(
-        payload.resolved_messages(), payload.mode, payload.provider, payload.model
+        payload.resolved_messages(),
+        payload.mode,
+        payload.provider,
+        payload.model,
+        payload.api_key,
     ):
         if event == "model":
             model = str(data.get("model", ""))
@@ -533,7 +550,7 @@ def generate_stream(payload: GenerateRequest) -> StreamingResponse:
 
     def event_stream() -> Generator[str, None, None]:
         for event, data in _generate_events(
-            messages, payload.mode, payload.provider, payload.model
+            messages, payload.mode, payload.provider, payload.model, payload.api_key
         ):
             yield _sse(event, data)
 

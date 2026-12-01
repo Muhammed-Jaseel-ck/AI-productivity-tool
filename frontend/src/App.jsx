@@ -34,6 +34,7 @@ const API_BASE_URL = USE_LOCAL_BACKEND_ORIGIN ? 'http://127.0.0.1:8000' : ''
 const STREAM_ENDPOINT = `${API_BASE_URL}/api/generate/stream`
 const HEALTH_ENDPOINT = `${API_BASE_URL}/api/health`
 const STORAGE_KEY = 'ai_hub_chats_v1'
+const KEYS_STORAGE_KEY = 'ai_hub_custom_keys_v1'
 const MAX_SAVED_CHATS = 30
 const MAX_CONTEXT_TURNS = 30
 
@@ -178,6 +179,27 @@ function loadSavedChats() {
 function saveChats(chats) {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(chats.slice(0, MAX_SAVED_CHATS)))
+  } catch {
+    // Ignore storage quota errors cleanly
+  }
+}
+
+function loadCustomKeys() {
+  try {
+    const raw = localStorage.getItem(KEYS_STORAGE_KEY)
+    const parsed = raw ? JSON.parse(raw) : {}
+    return {
+      groq: typeof parsed?.groq === 'string' ? parsed.groq : '',
+      gemini: typeof parsed?.gemini === 'string' ? parsed.gemini : '',
+    }
+  } catch {
+    return { groq: '', gemini: '' }
+  }
+}
+
+function saveCustomKeys(keys) {
+  try {
+    localStorage.setItem(KEYS_STORAGE_KEY, JSON.stringify(keys))
   } catch {
     // Ignore storage quota errors cleanly
   }
@@ -353,6 +375,8 @@ export default function App() {
   const [prompt, setPrompt] = useState('')
   const [streamingChatId, setStreamingChatId] = useState(null)
   const [availableProviders, setAvailableProviders] = useState({ groq: true, gemini: true })
+  const [customKeys, setCustomKeys] = useState(loadCustomKeys)
+  const [keyDraft, setKeyDraft] = useState('')
   const [error, setError] = useState('')
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [showScrollBtn, setShowScrollBtn] = useState(false)
@@ -676,6 +700,7 @@ export default function App() {
               mode: modeToUse,
               provider: providerToUse,
               model: modelToUse,
+              ...(customKeys[providerToUse] ? { api_key: customKeys[providerToUse] } : {}),
             }),
             signal: controller.signal,
           })
@@ -888,6 +913,26 @@ export default function App() {
       if (sidebarOpen) setSidebarOpen(false)
     }
   }
+
+  const handleSaveCustomKey = (e) => {
+    e.preventDefault()
+    const cleaned = keyDraft.trim()
+    if (!cleaned) return
+    const next = { ...customKeys, [selectedProvider]: cleaned }
+    setCustomKeys(next)
+    saveCustomKeys(next)
+    setKeyDraft('')
+    setError('')
+  }
+
+  const handleClearCustomKey = () => {
+    const next = { ...customKeys, [selectedProvider]: '' }
+    setCustomKeys(next)
+    saveCustomKeys(next)
+  }
+
+  const activeProviderReady =
+    availableProviders[selectedProvider] || Boolean(customKeys[selectedProvider])
 
   const lastAssistantId = [...activeMessages]
     .reverse()
@@ -1111,25 +1156,50 @@ export default function App() {
           </div>
         </header>
 
-        {backendStatus.state === 'ready' &&
-          ((selectedProvider === 'gemini' && !availableProviders.gemini) ||
-            (selectedProvider === 'groq' && !availableProviders.groq)) && (
-            <div className="topbar-alert">
-              <div className="alert-banner warning" role="status">
-                <AlertCircle size={17} style={{ flexShrink: 0, marginTop: 1 }} />
+        {backendStatus.state === 'ready' && !activeProviderReady && (
+          <div className="topbar-alert">
+            <div className="alert-banner warning key-banner" role="status">
+              <AlertCircle size={17} style={{ flexShrink: 0, marginTop: 1 }} />
+              <div className="key-banner-body">
                 <span>
-                  {selectedProvider === 'gemini' ? (
-                    <>
-                      <code>GEMINI_API_KEY</code> is not configured on this server. Add it in{' '}
-                      <code>backend/.env</code> (or Render Environment) to chat with Gemini.
-                    </>
-                  ) : (
-                    <>
-                      <code>GROQ_API_KEY</code> is not configured on this server. Add it in{' '}
-                      <code>backend/.env</code> (or Render Environment) to chat with Groq.
-                    </>
-                  )}
+                  <code>{selectedProvider === 'gemini' ? 'GEMINI_API_KEY' : 'GROQ_API_KEY'}</code>{' '}
+                  is not set on this server yet. Add it in Render Environment (for all devices),
+                  or paste a key here for this browser:
                 </span>
+                <form className="key-inline-form" onSubmit={handleSaveCustomKey}>
+                  <input
+                    type="password"
+                    className="key-inline-input"
+                    value={keyDraft}
+                    onChange={(e) => setKeyDraft(e.target.value)}
+                    placeholder={`Paste ${selectedProvider === 'gemini' ? 'Gemini' : 'Groq'} API key…`}
+                    aria-label="API key override"
+                  />
+                  <button type="submit" className="key-inline-btn" disabled={!keyDraft.trim()}>
+                    Use Key
+                  </button>
+                </form>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {backendStatus.state === 'ready' &&
+          !availableProviders[selectedProvider] &&
+          Boolean(customKeys[selectedProvider]) && (
+            <div className="topbar-alert">
+              <div className="alert-banner info-key" role="status">
+                <span>
+                  Using your browser-saved{' '}
+                  <strong>{selectedProvider === 'gemini' ? 'Gemini' : 'Groq'}</strong> key.
+                </span>
+                <button
+                  type="button"
+                  className="key-clear-btn"
+                  onClick={handleClearCustomKey}
+                >
+                  Clear key
+                </button>
               </div>
             </div>
           )}
