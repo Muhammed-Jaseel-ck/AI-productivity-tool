@@ -97,6 +97,9 @@ app.add_middleware(
 # ---------------------------------------------------------------------------
 # Request / Response schemas
 # ---------------------------------------------------------------------------
+ProviderChoice = Literal["auto", "groq", "gemini"]
+
+
 class ChatMessage(BaseModel):
     role: Literal["user", "assistant"]
     content: str = Field(..., min_length=1, max_length=20000)
@@ -114,6 +117,7 @@ class GenerateRequest(BaseModel):
     prompt: str | None = Field(default=None, max_length=20000)
     messages: list[ChatMessage] | None = Field(default=None, max_length=60)
     mode: Literal["general", "study", "coding"] = "general"
+    provider: ProviderChoice = "auto"
 
     @model_validator(mode="after")
     def validate_input(self) -> "GenerateRequest":
@@ -361,9 +365,18 @@ def _iter_gemini_events(
 # Unified provider orchestration
 # ---------------------------------------------------------------------------
 def _generate_events(
-    messages: list[dict[str, str]], mode: str
+    messages: list[dict[str, str]],
+    mode: str,
+    provider: ProviderChoice = "auto",
 ) -> Generator[tuple[str, dict[str, object]], None, None]:
-    """Yield generation events, trying Groq first and falling back to Gemini."""
+    """Yield generation events using the chosen provider (or Groq -> Gemini in auto mode)."""
+    if provider == "groq":
+        yield from _iter_groq_events(messages, mode)
+        return
+    if provider == "gemini":
+        yield from _iter_gemini_events(messages, mode)
+        return
+
     groq_key = _groq_key()
     gemini_key = _gemini_key()
 
@@ -430,6 +443,8 @@ def health_check() -> dict[str, object]:
         "status": "ok",
         "provider": primary,
         "model": model,
+        "groq_model": GROQ_MODELS[0],
+        "gemini_model": GEMINI_MODELS[0],
         "developer": "Jaseel",
         "groq_configured": groq_ok,
         "gemini_configured": gemini_ok,
@@ -438,16 +453,20 @@ def health_check() -> dict[str, object]:
 
 @app.post("/api/generate", response_model=GenerateResponse)
 def generate(payload: GenerateRequest) -> GenerateResponse:
-    """Non-streaming JSON generation endpoint (Groq primary, Gemini fallback)."""
+    """Non-streaming JSON generation endpoint (auto, groq, or gemini)."""
     chunks: list[str] = []
     model = ""
-    provider: Literal["groq", "gemini"] = "groq"
+    used_provider: Literal["groq", "gemini"] = (
+        "gemini" if payload.provider == "gemini" else "groq"
+    )
 
-    for event, data in _generate_events(payload.resolved_messages(), payload.mode):
+    for event, data in _generate_events(
+        payload.resolved_messages(), payload.mode, payload.provider
+    ):
         if event == "model":
             model = str(data.get("model", ""))
             raw_provider = data.get("provider", "groq")
-            provider = "gemini" if raw_provider == "gemini" else "groq"
+            used_provider = "gemini" if raw_provider == "gemini" else "groq"
         elif event == "chunk":
             chunks.append(str(data.get("text", "")))
         elif event == "error":
@@ -456,21 +475,22 @@ def generate(payload: GenerateRequest) -> GenerateResponse:
                 detail=str(data.get("detail", "Generation failed.")),
             )
 
+    default_model = GEMINI_MODELS[0] if used_provider == "gemini" else GROQ_MODELS[0]
     return GenerateResponse(
         response="".join(chunks),
         mode=payload.mode,
-        model=model or GROQ_MODELS[0],
-        provider=provider,
+        model=model or default_model,
+        provider=used_provider,
     )
 
 
 @app.post("/api/generate/stream")
 def generate_stream(payload: GenerateRequest) -> StreamingResponse:
-    """Stream a response as SSE — tries Groq first, falls back to Gemini."""
+    """Stream a response as SSE using the selected provider (or Groq -> Gemini fallback)."""
     messages = payload.resolved_messages()
 
     def event_stream() -> Generator[str, None, None]:
-        for event, data in _generate_events(messages, payload.mode):
+        for event, data in _generate_events(messages, payload.mode, payload.provider):
             yield _sse(event, data)
 
     return StreamingResponse(
