@@ -49,15 +49,17 @@ GEMINI_MODELS = [
 ]
 
 TOKENROUTER_MODELS = [
-    "deepseek-v4-flash",
-    "deepseek-v4-pro",
-    "deepseek/deepseek-chat",
+    "deepseek/deepseek-v4.1-flash-1017-free",
+    "deepseek/deepseek-v4.1-flash",
+    "deepseek/deepseek-v4-flash-0731",
+    "deepseek/deepseek-v4.1-flash-1017",
+    "deepseek/deepseek-v4-flash-vision-exp",
 ]
 
 SELECTABLE_MODELS = {
     "groq": GROQ_MODELS,
     "gemini": GEMINI_MODELS[:4],
-    "tokenrouter": TOKENROUTER_MODELS,
+    "tokenrouter": TOKENROUTER_MODELS[:3],
 }
 
 GROQ_RETRYABLE = {404, 408, 429, 500, 502, 503, 504}
@@ -220,7 +222,9 @@ def _tokenrouter_base_url(key: str) -> str:
         return configured
     if key.startswith("sk-or-"):
         return "https://openrouter.ai/api/v1"
-    return "https://api.tokenrouter.io/v1"
+    if key.startswith("tr_"):
+        return "https://api.tokenrouter.io/v1"
+    return "https://api.tokenrouter.com/v1"
 
 
 def _get_tokenrouter_client() -> httpx.Client:
@@ -517,7 +521,13 @@ def _iter_tokenrouter_events(
                 if resp.status_code >= 400:
                     body_text = resp.read().decode("utf-8", "replace")
                     last_error = _extract_error_detail(body_text, f"HTTP {resp.status_code}")
-                    if resp.status_code in {401, 403}:
+                    low_err = (last_error + " " + body_text).lower()
+                    is_auth_error = resp.status_code == 401 or (
+                        resp.status_code == 403
+                        and any(w in low_err for w in ("invalid", "unauthorized", "api_key", "api key"))
+                        and not any(w in low_err for w in ("quota", "balance", "credit"))
+                    )
+                    if is_auth_error:
                         yield (
                             "error",
                             {
@@ -526,8 +536,10 @@ def _iter_tokenrouter_events(
                             },
                         )
                         return
-                    if resp.status_code in TOKENROUTER_RETRYABLE or (
-                        resp.status_code == 400 and "model" in last_error.lower()
+                    if (
+                        resp.status_code == 403
+                        or resp.status_code in TOKENROUTER_RETRYABLE
+                        or (resp.status_code == 400 and "model" in last_error.lower())
                     ):
                         continue
                     yield ("error", {"code": resp.status_code, "detail": last_error})

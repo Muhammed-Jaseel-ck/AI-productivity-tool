@@ -9,7 +9,7 @@ A full-stack, installable **PWA** AI chat workbench powered by a **Python FastAP
 - **Installable Desktop/Mobile App (PWA)**: Open in Chrome, Edge, or Safari and click **Install App** (or **Add to Home screen**) to run it in its own standalone window.
 - **Unified Production Server**: FastAPI serves both `/api/*` and the built `frontend/dist` PWA from a single service (`Dockerfile` + `render.yaml` ready for free cloud hosting).
 - **Multi-Turn Chat & Saved Conversations**: Remembers context across follow-up turns (`messages` history) and saves chats locally across refreshes.
-- **Ultra-Fast Streaming Responses**: Uses Groq (`qwen/qwen3.8-27b`, with `openai/gpt-oss-120b` / `openai/gpt-oss-20b`), DeepSeek via TokenRouter (`deepseek-v4-flash`, `deepseek-v4-pro`, `deepseek/deepseek-chat`), and Gemini models over Server-Sent Events (`/api/generate/stream`) plus a standard JSON endpoint (`/api/generate`).
+- **Ultra-Fast Streaming Responses**: Uses Groq (`qwen/qwen3.8-27b`, with `openai/gpt-oss-120b` / `openai/gpt-oss-20b`), DeepSeek via TokenRouter (`deepseek/deepseek-v4.1-flash-1017-free`, `deepseek/deepseek-v4.1-flash`, `deepseek/deepseek-v4-flash-0731`), and Gemini models over Server-Sent Events (`/api/generate/stream`) plus a standard JSON endpoint (`/api/generate`).
 - **3 Tailored AI Modes**: **General**, **Study & Quiz**, and **Website & Coding**.
 
 ## Deploy Online for Free (Render — Permanent HTTPS Link)

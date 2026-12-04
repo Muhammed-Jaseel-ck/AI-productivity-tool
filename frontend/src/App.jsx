@@ -47,7 +47,11 @@ const PROVIDERS = [
 
 const DEFAULT_MODEL_CATALOG = {
   groq: ['qwen/qwen3.8-27b', 'openai/gpt-oss-120b', 'openai/gpt-oss-20b'],
-  tokenrouter: ['deepseek-v4-flash', 'deepseek-v4-pro', 'deepseek/deepseek-chat'],
+  tokenrouter: [
+    'deepseek/deepseek-v4.1-flash-1017-free',
+    'deepseek/deepseek-v4.1-flash',
+    'deepseek/deepseek-v4-flash-0731',
+  ],
   gemini: [
     'gemini-3.5-flash-lite',
     'gemini-3.1-flash-lite',
@@ -60,9 +64,12 @@ const MODEL_DETAILS = {
   'qwen/qwen3.8-27b': { name: 'Qwen 3.8 27B', tag: 'Fastest', desc: 'Instant answers & crisp Markdown' },
   'openai/gpt-oss-120b': { name: 'GPT-OSS 120B', tag: 'Smart', desc: 'Deep reasoning & complex tasks' },
   'openai/gpt-oss-20b': { name: 'GPT-OSS 20B', tag: 'Light', desc: 'Quick lightweight responses' },
-  'deepseek-v4-flash': { name: 'DeepSeek V4 Flash', tag: 'Fastest', desc: 'High-speed DeepSeek via TokenRouter' },
-  'deepseek-v4-pro': { name: 'DeepSeek V4 Pro', tag: 'Reasoning', desc: 'Deep coding & reasoning via TokenRouter' },
-  'deepseek/deepseek-chat': { name: 'DeepSeek Chat', tag: 'Balanced', desc: 'Standard DeepSeek V3 via TokenRouter' },
+  'deepseek/deepseek-v4.1-flash-1017-free': { name: 'DeepSeek V4.1 Flash', tag: 'Free', desc: 'Free DeepSeek V4.1 via TokenRouter' },
+  'deepseek/deepseek-v4.1-flash': { name: 'DeepSeek V4.1 Pro-Tier', tag: 'Fast', desc: 'Standard V4.1 Flash (requires balance)' },
+  'deepseek/deepseek-v4-flash-0731': { name: 'DeepSeek V4 Flash', tag: '0731', desc: 'DeepSeek V4 Flash (requires balance)' },
+  'deepseek/deepseek-v4.1-flash-1017': { name: 'DeepSeek V4.1 1017', tag: '1017', desc: 'TokenRouter V4.1 Flash 1017' },
+  'deepseek/deepseek-v4-flash-vision-exp': { name: 'DeepSeek V4 Vision', tag: 'Vision', desc: 'Experimental vision model' },
+  'deepseek/deepseek-chat': { name: 'DeepSeek Chat', tag: 'V3', desc: 'DeepSeek V3 chat model' },
   'gemini-3.5-flash-lite': { name: 'Gemini 3.5 Flash Lite', tag: 'Fastest', desc: 'Speedy everyday assistant' },
   'gemini-3.1-flash-lite': { name: 'Gemini 3.1 Flash Lite', tag: 'Fast', desc: 'Low-latency daily work' },
   'gemini-3.6-flash': { name: 'Gemini 3.6 Flash', tag: 'Balanced', desc: 'Well-rounded general intelligence' },
@@ -1296,7 +1303,7 @@ export default function App() {
                     onChange={(e) => setKeyDraft(e.target.value)}
                     placeholder={
                       selectedProvider === 'tokenrouter'
-                        ? 'Paste TokenRouter API key (tr_… or sk-…)…'
+                        ? 'Paste TokenRouter API key (sk-… or tr_…)…'
                         : `Paste ${selectedProviderMeta.shortLabel} API key…`
                     }
                     aria-label="API key override"
