@@ -1,8 +1,9 @@
 """
 All-in-One AI Productivity API — FastAPI backend
-Providers (in priority order):
-  1. Groq  (~120 ms time-to-first-token, free tier, no credit card)
-  2. Gemini (fallback, free tier)
+Providers:
+  1. Groq        (~120 ms time-to-first-token, free tier, no credit card)
+  2. Gemini      (fallback, free tier)
+  3. TokenRouter (DeepSeek models via OpenAI-compatible gateway)
 """
 
 import json
@@ -12,6 +13,7 @@ import threading
 from pathlib import Path
 from typing import Generator, Literal
 
+import httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -46,13 +48,21 @@ GEMINI_MODELS = [
     "gemini-3.8-flash",
 ]
 
+TOKENROUTER_MODELS = [
+    "deepseek-v4-flash",
+    "deepseek-v4-pro",
+    "deepseek/deepseek-chat",
+]
+
 SELECTABLE_MODELS = {
     "groq": GROQ_MODELS,
     "gemini": GEMINI_MODELS[:4],
+    "tokenrouter": TOKENROUTER_MODELS,
 }
 
 GROQ_RETRYABLE = {404, 408, 429, 500, 502, 503, 504}
 GEMINI_RETRYABLE = {404, 408, 429, 500, 502, 503, 504}
+TOKENROUTER_RETRYABLE = {404, 408, 429, 500, 502, 503, 504}
 
 DEVELOPER_IDENTITY = (
     "Identity note: You are the AI assistant powering AI Productivity Hub, "
@@ -102,7 +112,7 @@ app.add_middleware(
 # ---------------------------------------------------------------------------
 # Request / Response schemas
 # ---------------------------------------------------------------------------
-ProviderChoice = Literal["auto", "groq", "gemini"]
+ProviderChoice = Literal["auto", "groq", "gemini", "tokenrouter"]
 
 
 class ChatMessage(BaseModel):
@@ -141,15 +151,22 @@ class GenerateRequest(BaseModel):
         if self.model:
             is_gemini_model = self.model in GEMINI_MODELS or self.model.startswith("gemini-")
             is_groq_model = self.model in GROQ_MODELS
-            if self.provider == "groq" and is_gemini_model:
-                raise ValueError("Gemini models cannot be used with the Groq provider.")
-            if self.provider == "gemini" and is_groq_model:
-                raise ValueError("Groq models cannot be used with the Gemini provider.")
+            is_tokenrouter_model = (
+                self.model in TOKENROUTER_MODELS or self.model.startswith("deepseek")
+            )
+            if self.provider == "groq" and (is_gemini_model or is_tokenrouter_model):
+                raise ValueError("Selected model cannot be used with the Groq provider.")
+            if self.provider == "gemini" and (is_groq_model or is_tokenrouter_model):
+                raise ValueError("Selected model cannot be used with the Gemini provider.")
+            if self.provider == "tokenrouter" and (is_groq_model or is_gemini_model):
+                raise ValueError("Selected model cannot be used with TokenRouter.")
             if self.provider == "auto":
                 if is_gemini_model:
                     self.provider = "gemini"
                 elif is_groq_model:
                     self.provider = "groq"
+                elif is_tokenrouter_model:
+                    self.provider = "tokenrouter"
         return self
 
     def resolved_messages(self) -> list[dict[str, str]]:
@@ -164,7 +181,7 @@ class GenerateResponse(BaseModel):
     response: str
     mode: Literal["general", "study", "coding"]
     model: str
-    provider: Literal["groq", "gemini"]
+    provider: Literal["groq", "gemini", "tokenrouter"]
 
 
 # ---------------------------------------------------------------------------
@@ -173,6 +190,7 @@ class GenerateResponse(BaseModel):
 _client_lock = threading.Lock()
 _groq_cache: tuple[str, object] | None = None
 _gemini_cache: tuple[str, object] | None = None
+_tokenrouter_client: httpx.Client | None = None
 
 
 def _load_key(env_var: str, placeholder: str) -> str | None:
@@ -188,6 +206,32 @@ def _groq_key() -> str | None:
 
 def _gemini_key() -> str | None:
     return _load_key("GEMINI_API_KEY", "your_gemini_key_here")
+
+
+def _tokenrouter_key() -> str | None:
+    return _load_key("TOKENROUTER_API_KEY", "your_tokenrouter_key_here")
+
+
+def _tokenrouter_base_url(key: str) -> str:
+    if ENV_PATH.is_file():
+        load_dotenv(dotenv_path=ENV_PATH, override=True)
+    configured = os.getenv("TOKENROUTER_BASE_URL", "").strip().rstrip("/")
+    if configured:
+        return configured
+    if key.startswith("sk-"):
+        return "https://tokenrouter.me/v1"
+    return "https://api.tokenrouter.io/v1"
+
+
+def _get_tokenrouter_client() -> httpx.Client:
+    """Reuse a pooled HTTP client for OpenAI-compatible TokenRouter calls."""
+    global _tokenrouter_client
+    with _client_lock:
+        if _tokenrouter_client is None:
+            _tokenrouter_client = httpx.Client(
+                timeout=httpx.Timeout(connect=10.0, read=60.0, write=15.0, pool=10.0)
+            )
+        return _tokenrouter_client
 
 
 def _get_groq_client(key: str):
@@ -415,6 +459,138 @@ def _iter_gemini_events(
 
 
 # ---------------------------------------------------------------------------
+# Provider: TokenRouter (DeepSeek via OpenAI-compatible endpoint)
+# ---------------------------------------------------------------------------
+def _extract_error_detail(raw_text: str, fallback: str) -> str:
+    try:
+        parsed = json.loads(raw_text)
+        err = parsed.get("error")
+        if isinstance(err, dict) and err.get("message"):
+            return str(err["message"])
+        if parsed.get("detail"):
+            return str(parsed["detail"])
+    except Exception:
+        pass
+    return raw_text.strip() or fallback
+
+
+def _iter_tokenrouter_events(
+    messages: list[dict[str, str]],
+    mode: str,
+    model_override: str | None = None,
+    api_key_override: str | None = None,
+) -> Generator[tuple[str, dict[str, object]], None, None]:
+    """Stream events from TokenRouter's OpenAI-compatible DeepSeek endpoint."""
+    key = api_key_override or _tokenrouter_key()
+    if not key:
+        yield (
+            "error",
+            {
+                "code": 503,
+                "detail": "TOKENROUTER_API_KEY is not set. Add it in backend/.env or your host Environment settings.",
+            },
+        )
+        return
+
+    client = _get_tokenrouter_client()
+    endpoint = f"{_tokenrouter_base_url(key)}/chat/completions"
+    headers = {
+        "Authorization": f"Bearer {key}",
+        "Content-Type": "application/json",
+        "Accept": "text/event-stream",
+    }
+    api_messages = [{"role": "system", "content": _system_instruction(mode)}, *messages]
+    candidate_models = _candidate_models(TOKENROUTER_MODELS, model_override)
+    last_error = ""
+
+    for model in candidate_models:
+        yielded = False
+        payload = {
+            "model": model,
+            "messages": api_messages,
+            "stream": True,
+            "temperature": 0.7,
+            "max_tokens": 4096,
+        }
+        try:
+            with client.stream("POST", endpoint, headers=headers, json=payload) as resp:
+                if resp.status_code >= 400:
+                    body_text = resp.read().decode("utf-8", "replace")
+                    last_error = _extract_error_detail(body_text, f"HTTP {resp.status_code}")
+                    if resp.status_code in {401, 403}:
+                        yield (
+                            "error",
+                            {
+                                "code": resp.status_code,
+                                "detail": "Invalid or unauthorized TOKENROUTER_API_KEY.",
+                            },
+                        )
+                        return
+                    if resp.status_code in TOKENROUTER_RETRYABLE or (
+                        resp.status_code == 400 and "model" in last_error.lower()
+                    ):
+                        continue
+                    yield ("error", {"code": resp.status_code, "detail": last_error})
+                    return
+
+                for raw_line in resp.iter_lines():
+                    line = raw_line.strip()
+                    if not line or line.startswith(":"):
+                        continue
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(chunk, dict) and chunk.get("error"):
+                        err = chunk["error"]
+                        msg = err.get("message") if isinstance(err, dict) else str(err)
+                        raise RuntimeError(msg or "TokenRouter stream error")
+                    choices = chunk.get("choices") or []
+                    if not choices:
+                        continue
+                    choice = choices[0] or {}
+                    delta = choice.get("delta") or choice.get("message") or {}
+                    text = delta.get("content") or ""
+                    if text:
+                        if not yielded:
+                            yield (
+                                "model",
+                                {"model": model, "mode": mode, "provider": "tokenrouter"},
+                            )
+                            yielded = True
+                        yield ("chunk", {"text": text})
+
+                if yielded:
+                    yield ("done", {"model": model, "mode": mode, "provider": "tokenrouter"})
+                    return
+
+                last_error = "Empty response from TokenRouter"
+        except httpx.TimeoutException as exc:
+            last_error = f"TokenRouter request timed out: {exc}"
+            if yielded:
+                yield ("error", {"code": 504, "detail": last_error})
+                return
+            continue
+        except httpx.HTTPError as exc:
+            last_error = f"Could not reach TokenRouter API: {exc}"
+            yield ("error", {"code": 503, "detail": last_error})
+            return
+        except Exception as exc:
+            last_error = str(exc)
+            if yielded:
+                yield ("error", {"code": 500, "detail": last_error})
+                return
+            continue
+
+    yield ("error", {"code": 503, "detail": f"All DeepSeek models unavailable: {last_error}"})
+
+
+# ---------------------------------------------------------------------------
 # Unified provider orchestration
 # ---------------------------------------------------------------------------
 def _generate_events(
@@ -424,16 +600,20 @@ def _generate_events(
     model_override: str | None = None,
     api_key_override: str | None = None,
 ) -> Generator[tuple[str, dict[str, object]], None, None]:
-    """Yield generation events using the chosen provider (or Groq -> Gemini in auto mode)."""
+    """Yield generation events using the chosen provider (or auto fallback)."""
     if provider == "groq":
         yield from _iter_groq_events(messages, mode, model_override, api_key_override)
         return
     if provider == "gemini":
         yield from _iter_gemini_events(messages, mode, model_override, api_key_override)
         return
+    if provider == "tokenrouter":
+        yield from _iter_tokenrouter_events(messages, mode, model_override, api_key_override)
+        return
 
     groq_key = _groq_key()
     gemini_key = _gemini_key()
+    tokenrouter_key = _tokenrouter_key()
 
     if groq_key:
         emitted_chunks = False
@@ -472,6 +652,8 @@ def _generate_events(
 
     elif gemini_key:
         yield from _iter_gemini_events(messages, mode)
+    elif tokenrouter_key:
+        yield from _iter_tokenrouter_events(messages, mode)
     else:
         yield (
             "error",
@@ -479,7 +661,7 @@ def _generate_events(
                 "code": 503,
                 "detail": (
                     "No API key configured. "
-                    "Add GROQ_API_KEY (free at console.groq.com) or GEMINI_API_KEY in backend/.env"
+                    "Add GROQ_API_KEY, GEMINI_API_KEY, or TOKENROUTER_API_KEY in backend/.env"
                 ),
             },
         )
@@ -492,28 +674,43 @@ def _generate_events(
 def health_check() -> dict[str, object]:
     groq_ok = bool(_groq_key())
     gemini_ok = bool(_gemini_key())
-    primary = "groq" if groq_ok else ("gemini" if gemini_ok else "none")
-    model = GROQ_MODELS[0] if groq_ok else (GEMINI_MODELS[0] if gemini_ok else "—")
+    tokenrouter_ok = bool(_tokenrouter_key())
+    primary = (
+        "groq"
+        if groq_ok
+        else ("gemini" if gemini_ok else ("tokenrouter" if tokenrouter_ok else "none"))
+    )
+    model = (
+        GROQ_MODELS[0]
+        if groq_ok
+        else (
+            GEMINI_MODELS[0]
+            if gemini_ok
+            else (TOKENROUTER_MODELS[0] if tokenrouter_ok else "—")
+        )
+    )
     return {
         "status": "ok",
         "provider": primary,
         "model": model,
         "groq_model": GROQ_MODELS[0],
         "gemini_model": GEMINI_MODELS[0],
+        "tokenrouter_model": TOKENROUTER_MODELS[0],
         "available_models": SELECTABLE_MODELS,
         "developer": "Jaseel",
         "groq_configured": groq_ok,
         "gemini_configured": gemini_ok,
+        "tokenrouter_configured": tokenrouter_ok,
     }
 
 
 @app.post("/api/generate", response_model=GenerateResponse)
 def generate(payload: GenerateRequest) -> GenerateResponse:
-    """Non-streaming JSON generation endpoint (auto, groq, or gemini)."""
+    """Non-streaming JSON generation endpoint (auto, groq, gemini, or tokenrouter)."""
     chunks: list[str] = []
     model = ""
-    used_provider: Literal["groq", "gemini"] = (
-        "gemini" if payload.provider == "gemini" else "groq"
+    used_provider: Literal["groq", "gemini", "tokenrouter"] = (
+        payload.provider if payload.provider in {"groq", "gemini", "tokenrouter"} else "groq"
     )
 
     for event, data in _generate_events(
@@ -526,7 +723,9 @@ def generate(payload: GenerateRequest) -> GenerateResponse:
         if event == "model":
             model = str(data.get("model", ""))
             raw_provider = data.get("provider", "groq")
-            used_provider = "gemini" if raw_provider == "gemini" else "groq"
+            used_provider = (
+                raw_provider if raw_provider in {"groq", "gemini", "tokenrouter"} else "groq"
+            )
         elif event == "chunk":
             chunks.append(str(data.get("text", "")))
         elif event == "error":
@@ -535,7 +734,11 @@ def generate(payload: GenerateRequest) -> GenerateResponse:
                 detail=str(data.get("detail", "Generation failed.")),
             )
 
-    default_model = GEMINI_MODELS[0] if used_provider == "gemini" else GROQ_MODELS[0]
+    default_model = (
+        TOKENROUTER_MODELS[0]
+        if used_provider == "tokenrouter"
+        else (GEMINI_MODELS[0] if used_provider == "gemini" else GROQ_MODELS[0])
+    )
     return GenerateResponse(
         response="".join(chunks),
         mode=payload.mode,

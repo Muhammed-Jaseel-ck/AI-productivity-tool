@@ -12,6 +12,7 @@ import {
   ChevronDown,
   Code2,
   Copy,
+  Cpu,
   Download,
   KeyRound,
   Loader2,
@@ -39,12 +40,14 @@ const MAX_SAVED_CHATS = 30
 const MAX_CONTEXT_TURNS = 30
 
 const PROVIDERS = [
-  { id: 'groq', label: 'Groq', hint: 'Ultra-fast LPU inference' },
-  { id: 'gemini', label: 'Google Gemini', hint: 'Balanced reasoning & clarity' },
+  { id: 'groq', label: 'Groq', shortLabel: 'Groq', hint: 'Ultra-fast LPU inference' },
+  { id: 'tokenrouter', label: 'DeepSeek · TokenRouter', shortLabel: 'DeepSeek', hint: 'DeepSeek via TokenRouter' },
+  { id: 'gemini', label: 'Google Gemini', shortLabel: 'Gemini', hint: 'Balanced reasoning & clarity' },
 ]
 
 const DEFAULT_MODEL_CATALOG = {
   groq: ['qwen/qwen3.8-27b', 'openai/gpt-oss-120b', 'openai/gpt-oss-20b'],
+  tokenrouter: ['deepseek-v4-flash', 'deepseek-v4-pro', 'deepseek/deepseek-chat'],
   gemini: [
     'gemini-3.5-flash-lite',
     'gemini-3.1-flash-lite',
@@ -57,6 +60,9 @@ const MODEL_DETAILS = {
   'qwen/qwen3.8-27b': { name: 'Qwen 3.8 27B', tag: 'Fastest', desc: 'Instant answers & crisp Markdown' },
   'openai/gpt-oss-120b': { name: 'GPT-OSS 120B', tag: 'Smart', desc: 'Deep reasoning & complex tasks' },
   'openai/gpt-oss-20b': { name: 'GPT-OSS 20B', tag: 'Light', desc: 'Quick lightweight responses' },
+  'deepseek-v4-flash': { name: 'DeepSeek V4 Flash', tag: 'Fastest', desc: 'High-speed DeepSeek via TokenRouter' },
+  'deepseek-v4-pro': { name: 'DeepSeek V4 Pro', tag: 'Reasoning', desc: 'Deep coding & reasoning via TokenRouter' },
+  'deepseek/deepseek-chat': { name: 'DeepSeek Chat', tag: 'Balanced', desc: 'Standard DeepSeek V3 via TokenRouter' },
   'gemini-3.5-flash-lite': { name: 'Gemini 3.5 Flash Lite', tag: 'Fastest', desc: 'Speedy everyday assistant' },
   'gemini-3.1-flash-lite': { name: 'Gemini 3.1 Flash Lite', tag: 'Fast', desc: 'Low-latency daily work' },
   'gemini-3.6-flash': { name: 'Gemini 3.6 Flash', tag: 'Balanced', desc: 'Well-rounded general intelligence' },
@@ -106,9 +112,19 @@ const MODES = [
 ]
 
 function normalizeProvider(raw, fallbackProvider) {
-  if (raw === 'groq' || raw === 'gemini') return raw
-  if (fallbackProvider === 'gemini') return 'gemini'
+  if (raw === 'groq' || raw === 'gemini' || raw === 'tokenrouter') return raw
+  if (fallbackProvider === 'gemini' || fallbackProvider === 'tokenrouter') return fallbackProvider
   return 'groq'
+}
+
+function getProviderMeta(providerId) {
+  return PROVIDERS.find((p) => p.id === providerId) || PROVIDERS[0]
+}
+
+function ProviderIcon({ providerId, size = 13 }) {
+  if (providerId === 'groq') return <Zap size={size} />
+  if (providerId === 'tokenrouter') return <Cpu size={size} />
+  return <Sparkles size={size} />
 }
 
 function getModelMeta(modelId) {
@@ -206,9 +222,10 @@ function loadCustomKeys() {
     return {
       groq: typeof parsed?.groq === 'string' ? parsed.groq : '',
       gemini: typeof parsed?.gemini === 'string' ? parsed.gemini : '',
+      tokenrouter: typeof parsed?.tokenrouter === 'string' ? parsed.tokenrouter : '',
     }
   } catch {
-    return { groq: '', gemini: '' }
+    return { groq: '', gemini: '', tokenrouter: '' }
   }
 }
 
@@ -340,7 +357,7 @@ function ModelPicker({
         aria-label="Choose AI model"
       >
         <span className="model-picker-icon" data-provider={selectedProvider}>
-          {selectedProvider === 'groq' ? <Zap size={13} /> : <Sparkles size={13} />}
+          <ProviderIcon providerId={selectedProvider} size={13} />
         </span>
         <span className="model-picker-label">{activeMeta.name}</span>
         {isStreaming ? (
@@ -364,7 +381,7 @@ function ModelPicker({
               <div key={provider.id} className={`model-group ${pIdx > 0 ? 'divided' : ''}`}>
                 <div className="model-group-header">
                   <span className="model-group-title">
-                    {provider.id === 'groq' ? <Zap size={11} /> : <Sparkles size={11} />}
+                    <ProviderIcon providerId={provider.id} size={11} />
                     <span>{provider.label}</span>
                   </span>
                   {!hasServerKey && (
@@ -445,7 +462,7 @@ function MessageRow({
     )
   }
 
-  const providerTag = message.provider === 'gemini' ? 'Gemini' : 'Groq'
+  const providerTag = getProviderMeta(message.provider).shortLabel
   const modelLabel = message.model ? getModelMeta(message.model).name : ''
 
   return (
@@ -515,12 +532,17 @@ export default function App() {
   const [selectedProvider, setSelectedProvider] = useState('groq')
   const [selectedModels, setSelectedModels] = useState({
     groq: DEFAULT_MODEL_CATALOG.groq[0],
+    tokenrouter: DEFAULT_MODEL_CATALOG.tokenrouter[0],
     gemini: DEFAULT_MODEL_CATALOG.gemini[0],
   })
   const [modelCatalog, setModelCatalog] = useState(DEFAULT_MODEL_CATALOG)
   const [prompt, setPrompt] = useState('')
   const [streamingChatId, setStreamingChatId] = useState(null)
-  const [availableProviders, setAvailableProviders] = useState({ groq: true, gemini: true })
+  const [availableProviders, setAvailableProviders] = useState({
+    groq: true,
+    tokenrouter: true,
+    gemini: true,
+  })
   const [customKeys, setCustomKeys] = useState(loadCustomKeys)
   const [keyDraft, setKeyDraft] = useState('')
   const [error, setError] = useState('')
@@ -618,22 +640,32 @@ export default function App() {
         if (cancelled) return
         setAvailableProviders({
           groq: Boolean(data.groq_configured),
+          tokenrouter: Boolean(data.tokenrouter_configured),
           gemini: Boolean(data.gemini_configured),
         })
-        if (data.available_models?.groq?.length || data.available_models?.gemini?.length) {
+        if (
+          data.available_models?.groq?.length ||
+          data.available_models?.tokenrouter?.length ||
+          data.available_models?.gemini?.length
+        ) {
           setModelCatalog({
             groq: data.available_models.groq?.length
               ? data.available_models.groq
               : DEFAULT_MODEL_CATALOG.groq,
+            tokenrouter: data.available_models.tokenrouter?.length
+              ? data.available_models.tokenrouter
+              : DEFAULT_MODEL_CATALOG.tokenrouter,
             gemini: data.available_models.gemini?.length
               ? data.available_models.gemini
               : DEFAULT_MODEL_CATALOG.gemini,
           })
         }
-        if (!userPickedProviderRef.current && !data.groq_configured && data.gemini_configured) {
-          setSelectedProvider('gemini')
+        if (!userPickedProviderRef.current && !data.groq_configured) {
+          if (data.gemini_configured) setSelectedProvider('gemini')
+          else if (data.tokenrouter_configured) setSelectedProvider('tokenrouter')
         }
-        const configured = data.groq_configured || data.gemini_configured
+        const configured =
+          data.groq_configured || data.gemini_configured || data.tokenrouter_configured
         setBackendState(configured ? 'ready' : 'warn')
       } catch {
         if (!cancelled) {
@@ -1076,9 +1108,13 @@ export default function App() {
   const activeProviderReady =
     availableProviders[selectedProvider] || Boolean(customKeys[selectedProvider])
 
-  const fallbackProvider = selectedProvider === 'gemini' ? 'groq' : 'gemini'
-  const canSwitchToFallback =
-    availableProviders[fallbackProvider] || Boolean(customKeys[fallbackProvider])
+  const fallbackProvider =
+    ['groq', 'tokenrouter', 'gemini'].find(
+      (id) => id !== selectedProvider && (availableProviders[id] || Boolean(customKeys[id]))
+    ) || null
+  const canSwitchToFallback = Boolean(fallbackProvider)
+  const selectedProviderMeta = getProviderMeta(selectedProvider)
+  const fallbackProviderMeta = fallbackProvider ? getProviderMeta(fallbackProvider) : null
 
   const lastAssistantId = [...activeMessages]
     .reverse()
@@ -1246,10 +1282,10 @@ export default function App() {
               <KeyRound size={15} className="alert-icon" />
               <div className="key-banner-body">
                 <span>
-                  {selectedProvider === 'gemini' ? 'Gemini' : 'Groq'} isn&apos;t configured on
-                  this server yet. Paste your own API key for this browser
-                  {canSwitchToFallback
-                    ? `, or switch back to ${fallbackProvider === 'groq' ? 'Groq' : 'Gemini'}.`
+                  {selectedProviderMeta.shortLabel} isn&apos;t configured on this server yet. Paste
+                  your own API key for this browser
+                  {canSwitchToFallback && fallbackProviderMeta
+                    ? `, or switch back to ${fallbackProviderMeta.shortLabel}.`
                     : '.'}
                 </span>
                 <form className="key-inline-form" onSubmit={handleSaveCustomKey}>
@@ -1258,13 +1294,17 @@ export default function App() {
                     className="key-inline-input"
                     value={keyDraft}
                     onChange={(e) => setKeyDraft(e.target.value)}
-                    placeholder={`Paste ${selectedProvider === 'gemini' ? 'Gemini' : 'Groq'} API key…`}
+                    placeholder={
+                      selectedProvider === 'tokenrouter'
+                        ? 'Paste TokenRouter API key (tr_… or sk-…)…'
+                        : `Paste ${selectedProviderMeta.shortLabel} API key…`
+                    }
                     aria-label="API key override"
                   />
                   <button type="submit" className="key-inline-btn" disabled={!keyDraft.trim()}>
                     Save Key
                   </button>
-                  {canSwitchToFallback && (
+                  {canSwitchToFallback && fallbackProviderMeta && (
                     <button
                       type="button"
                       className="key-switch-btn"
@@ -1275,7 +1315,7 @@ export default function App() {
                         )
                       }
                     >
-                      Use {fallbackProvider === 'groq' ? 'Groq' : 'Gemini'}
+                      Use {fallbackProviderMeta.shortLabel}
                     </button>
                   )}
                 </form>
@@ -1290,8 +1330,7 @@ export default function App() {
             <div className="topbar-alert">
               <div className="alert-banner info-key" role="status">
                 <span>
-                  Using your browser-saved{' '}
-                  <strong>{selectedProvider === 'gemini' ? 'Gemini' : 'Groq'}</strong> key.
+                  Using your browser-saved <strong>{selectedProviderMeta.shortLabel}</strong> key.
                 </span>
                 <button
                   type="button"
@@ -1309,11 +1348,9 @@ export default function App() {
             <div className="alert-banner warning" role="status">
               <AlertCircle size={16} className="alert-icon" />
               <span>
-                No server API key configured. Add <code>GROQ_API_KEY</code> (free at{' '}
-                <a href="https://console.groq.com" target="_blank" rel="noopener noreferrer">
-                  console.groq.com
-                </a>
-                ) or <code>GEMINI_API_KEY</code> in <code>backend/.env</code>.
+                No server API key configured. Add <code>GROQ_API_KEY</code>,{' '}
+                <code>TOKENROUTER_API_KEY</code>, or <code>GEMINI_API_KEY</code> in{' '}
+                <code>backend/.env</code>.
               </span>
             </div>
           </div>
