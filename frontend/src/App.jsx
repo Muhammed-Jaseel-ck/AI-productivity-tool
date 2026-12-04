@@ -11,6 +11,7 @@ import {
   Check,
   Code2,
   Copy,
+  Cpu,
   Download,
   Loader2,
   Menu,
@@ -19,10 +20,10 @@ import {
   RotateCcw,
   Sparkles,
   Square,
-  Terminal,
   Trash2,
   User,
   X,
+  Zap,
 } from 'lucide-react'
 import './App.css'
 
@@ -39,8 +40,8 @@ const MAX_SAVED_CHATS = 30
 const MAX_CONTEXT_TURNS = 30
 
 const PROVIDERS = [
-  { id: 'groq', label: '⚡ Groq', title: 'Groq LPU' },
-  { id: 'gemini', label: '◆ Gemini', title: 'Google Gemini' },
+  { id: 'groq', label: 'Groq', title: 'Groq LPU' },
+  { id: 'gemini', label: 'Gemini', title: 'Google Gemini' },
 ]
 
 const DEFAULT_MODEL_CATALOG = {
@@ -305,7 +306,7 @@ function MessageRow({
     )
   }
 
-  const providerTag = message.provider === 'gemini' ? '◆ Gemini' : '⚡ Groq'
+  const providerTag = message.provider === 'gemini' ? 'Gemini' : 'Groq'
 
   return (
     <div className="msg-row msg-row-assistant">
@@ -384,10 +385,7 @@ export default function App() {
   const [isStandalone, setIsStandalone] = useState(() =>
     typeof window !== 'undefined' && window.matchMedia('(display-mode: standalone)').matches
   )
-  const [backendStatus, setBackendStatus] = useState({
-    state: 'checking',
-    detail: 'Checking backend connection…',
-  })
+  const [backendState, setBackendState] = useState('checking')
 
   const abortRef = useRef(null)
   const threadRef = useRef(null)
@@ -473,22 +471,10 @@ export default function App() {
           setSelectedProvider('gemini')
         }
         const configured = data.groq_configured || data.gemini_configured
-        setBackendStatus(
-          configured
-            ? {
-              state: 'ready',
-              detail: `Online · ${data.provider === 'groq' ? '⚡ Groq' : '◆ Gemini'} · ${data.model}`,
-            }
-            : { state: 'warn', detail: 'Online · Add GROQ_API_KEY in backend/.env' }
-        )
+        setBackendState(configured ? 'ready' : 'warn')
       } catch {
         if (!cancelled) {
-          setBackendStatus({
-            state: USE_LOCAL_BACKEND_ORIGIN ? 'offline' : 'waking',
-            detail: USE_LOCAL_BACKEND_ORIGIN
-              ? 'Offline · Run uvicorn main:app on port 8000'
-              : 'Waking up cloud server… (auto-retrying)',
-          })
+          setBackendState(USE_LOCAL_BACKEND_ORIGIN ? 'offline' : 'waking')
           retryTimer = setTimeout(checkHealth, USE_LOCAL_BACKEND_ORIGIN ? 5000 : 4000)
         }
       } finally {
@@ -955,8 +941,13 @@ export default function App() {
       >
         <div className="sidebar-top">
           <div className="brand">
-            <div className="brand-icon">
-              <Terminal size={18} />
+            <div className="brand-icon" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
+                <path
+                  d="M12 2L14.4 9.6L22 12L14.4 14.4L12 22L9.6 14.4L2 12L9.6 9.6L12 2Z"
+                  fill="currentColor"
+                />
+              </svg>
             </div>
             <div className="brand-text">
               <h1 className="brand-title">AI Productivity Hub</h1>
@@ -1068,21 +1059,14 @@ export default function App() {
           </div>
         </div>
 
-        <div className="sidebar-footer">
-          {installPrompt && !isStandalone && (
+        {installPrompt && !isStandalone && (
+          <div className="sidebar-footer">
             <button type="button" className="install-app-btn" onClick={handleInstallApp}>
               <Download size={15} />
               <span>Install App</span>
             </button>
-          )}
-          <div className="status-card">
-            <div className="status-row">
-              <span className={`status-dot ${backendStatus.state}`} />
-              <span>API Status</span>
-            </div>
-            <p className="status-detail">{backendStatus.detail}</p>
           </div>
-        </div>
+        )}
       </aside>
 
       {/* Main Chat App Workspace */}
@@ -1132,12 +1116,13 @@ export default function App() {
                   onClick={() => handleProviderChange(p.id)}
                   disabled={isStreaming}
                 >
-                  {p.label}
+                  {p.id === 'groq' ? <Zap size={12} /> : <Sparkles size={12} />}
+                  <span>{p.label}</span>
                 </button>
               ))}
             </div>
             <label className="model-select-wrap" aria-label="Select AI model">
-              <Sparkles size={12} />
+              <Cpu size={12} />
               <select
                 className="model-select"
                 value={activeModel}
@@ -1155,7 +1140,7 @@ export default function App() {
           </div>
         </header>
 
-        {backendStatus.state === 'ready' && !activeProviderReady && (
+        {backendState === 'ready' && !activeProviderReady && (
           <div className="topbar-alert">
             <div className="alert-banner warning key-banner" role="status">
               <AlertCircle size={17} style={{ flexShrink: 0, marginTop: 1 }} />
@@ -1183,7 +1168,7 @@ export default function App() {
           </div>
         )}
 
-        {backendStatus.state === 'ready' &&
+        {backendState === 'ready' &&
           !availableProviders[selectedProvider] &&
           Boolean(customKeys[selectedProvider]) && (
             <div className="topbar-alert">
@@ -1203,7 +1188,7 @@ export default function App() {
             </div>
           )}
 
-        {backendStatus.state === 'warn' && (
+        {backendState === 'warn' && (
           <div className="topbar-alert">
             <div className="alert-banner warning" role="status">
               <AlertCircle size={17} style={{ flexShrink: 0, marginTop: 1 }} />
