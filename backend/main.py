@@ -218,8 +218,8 @@ def _tokenrouter_base_url(key: str) -> str:
     configured = os.getenv("TOKENROUTER_BASE_URL", "").strip().rstrip("/")
     if configured:
         return configured
-    if key.startswith("sk-"):
-        return "https://tokenrouter.me/v1"
+    if key.startswith("sk-or-"):
+        return "https://openrouter.ai/api/v1"
     return "https://api.tokenrouter.io/v1"
 
 
