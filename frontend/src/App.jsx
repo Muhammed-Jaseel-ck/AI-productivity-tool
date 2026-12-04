@@ -476,9 +476,9 @@ export default function App() {
         setBackendStatus(
           configured
             ? {
-                state: 'ready',
-                detail: `Online · ${data.provider === 'groq' ? '⚡ Groq' : '◆ Gemini'} · ${data.model}`,
-              }
+              state: 'ready',
+              detail: `Online · ${data.provider === 'groq' ? '⚡ Groq' : '◆ Gemini'} · ${data.model}`,
+            }
             : { state: 'warn', detail: 'Online · Add GROQ_API_KEY in backend/.env' }
         )
       } catch {
@@ -823,13 +823,13 @@ export default function App() {
         prev.map((c) =>
           c.id === activeChatId
             ? {
-                ...c,
-                mode: selectedMode,
-                providerPreference: selectedProvider,
-                modelPreference: activeModel,
-                updatedAt: Date.now(),
-                messages: [...c.messages, userMsg, assistantMsg],
-              }
+              ...c,
+              mode: selectedMode,
+              providerPreference: selectedProvider,
+              modelPreference: activeModel,
+              updatedAt: Date.now(),
+              messages: [...c.messages, userMsg, assistantMsg],
+            }
             : c
         )
       )
@@ -878,12 +878,12 @@ export default function App() {
       prev.map((c) =>
         c.id === activeChat.id
           ? {
-              ...c,
-              providerPreference: selectedProvider,
-              modelPreference: activeModel,
-              updatedAt: Date.now(),
-              messages: [...trimmed, assistantMsg],
-            }
+            ...c,
+            providerPreference: selectedProvider,
+            modelPreference: activeModel,
+            updatedAt: Date.now(),
+            messages: [...trimmed, assistantMsg],
+          }
           : c
       )
     )
@@ -960,7 +960,6 @@ export default function App() {
             </div>
             <div className="brand-text">
               <h1 className="brand-title">AI Productivity Hub</h1>
-              <p className="brand-subtitle">Developed by Jaseel</p>
             </div>
           </div>
           <button
@@ -1106,7 +1105,7 @@ export default function App() {
                 {activeChat ? activeChat.title : `${currentMode.label} Chat`}
               </h2>
               <span className="topbar-subtitle">
-                {currentMode.label} Mode · AI Hub by Jaseel
+                {currentMode.label}
               </span>
             </div>
           </div>
@@ -1344,12 +1343,6 @@ export default function App() {
               </div>
             </form>
 
-            <div className="composer-caption">
-              <span>
-                <kbd>Enter</kbd> to send · <kbd>Shift</kbd> + <kbd>Enter</kbd> for new line
-              </span>
-              <span>Built by Jaseel</span>
-            </div>
           </div>
         </div>
       </main>
