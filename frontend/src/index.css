@@ -1,21 +1,21 @@
 :root {
-  --bg-canvas: #0b0b0d;
-  --bg-sidebar: #111114;
-  --bg-surface: #17171b;
-  --bg-surface-hover: #1f1f25;
-  --bg-elevated: #23232a;
-  --bg-code: #0e0e11;
+  --bg-canvas: #09090b;
+  --bg-sidebar: #101013;
+  --bg-surface: #16161a;
+  --bg-surface-hover: #1e1e24;
+  --bg-elevated: #222229;
+  --bg-code: #0d0d10;
 
-  --border-subtle: rgba(255, 255, 255, 0.07);
+  --border-subtle: rgba(255, 255, 255, 0.065);
   --border-medium: rgba(255, 255, 255, 0.11);
-  --border-strong: rgba(255, 255, 255, 0.17);
+  --border-strong: rgba(255, 255, 255, 0.18);
   --highlight-top: inset 0 1px 0 rgba(255, 255, 255, 0.045);
 
   --text-primary: #f4f4f5;
   --text-secondary: #a1a1aa;
   --text-muted: #71717a;
 
-  --cta-bg: #f4f4f5;
+  --cta-bg: #fafafa;
   --cta-hover: #ffffff;
   --cta-text: #09090b;
 
@@ -29,8 +29,8 @@
   --danger-text: #fca5a5;
 
   --warn-bg: rgba(245, 158, 11, 0.08);
-  --warn-border: rgba(245, 158, 11, 0.26);
-  --warn-text: #fcd34d;
+  --warn-border: rgba(245, 158, 11, 0.24);
+  --warn-text: #fde68a;
 
   --ok-bg: rgba(52, 211, 153, 0.12);
   --ok-text: #6ee7b7;
@@ -73,6 +73,18 @@ select {
   font-family: inherit;
 }
 
+button:focus-visible,
+textarea:focus-visible,
+input:focus-visible,
+[role='button']:focus-visible {
+  outline: 2px solid rgba(255, 255, 255, 0.28);
+  outline-offset: 2px;
+}
+
+.chat-textarea:focus-visible {
+  outline: none;
+}
+
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -83,10 +95,10 @@ select {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.12);
   border-radius: 999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.26);
+  background: rgba(255, 255, 255, 0.24);
 }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import rehypeHighlight from 'rehype-highlight'
@@ -9,19 +9,18 @@ import {
   ArrowUp,
   BookOpen,
   Check,
+  ChevronDown,
   Code2,
   Copy,
-  Cpu,
   Download,
+  KeyRound,
   Loader2,
-  Menu,
-  MessageSquare,
-  Plus,
+  PanelLeft,
   RotateCcw,
   Sparkles,
   Square,
+  SquarePen,
   Trash2,
-  User,
   X,
   Zap,
 } from 'lucide-react'
@@ -40,8 +39,8 @@ const MAX_SAVED_CHATS = 30
 const MAX_CONTEXT_TURNS = 30
 
 const PROVIDERS = [
-  { id: 'groq', label: 'Groq', title: 'Groq LPU' },
-  { id: 'gemini', label: 'Gemini', title: 'Google Gemini' },
+  { id: 'groq', label: 'Groq', hint: 'Ultra-fast LPU inference' },
+  { id: 'gemini', label: 'Google Gemini', hint: 'Balanced reasoning & clarity' },
 ]
 
 const DEFAULT_MODEL_CATALOG = {
@@ -54,41 +53,35 @@ const DEFAULT_MODEL_CATALOG = {
   ],
 }
 
-const MODEL_LABELS = {
-  'qwen/qwen3.8-27b': 'Qwen 3.8 27B (Fastest)',
-  'openai/gpt-oss-120b': 'GPT-OSS 120B',
-  'openai/gpt-oss-20b': 'GPT-OSS 20B',
-  'gemini-3.5-flash-lite': 'Gemini 3.5 Flash Lite (Fastest)',
-  'gemini-3.1-flash-lite': 'Gemini 3.1 Flash Lite (Fast)',
-  'gemini-3.6-flash': 'Gemini 3.6 Flash',
-  'gemini-3.5-flash': 'Gemini 3.5 Flash',
-}
-
-function normalizeProvider(raw, fallbackProvider) {
-  if (raw === 'groq' || raw === 'gemini') return raw
-  if (fallbackProvider === 'gemini') return 'gemini'
-  return 'groq'
+const MODEL_DETAILS = {
+  'qwen/qwen3.8-27b': { name: 'Qwen 3.8 27B', tag: 'Fastest', desc: 'Instant answers & crisp Markdown' },
+  'openai/gpt-oss-120b': { name: 'GPT-OSS 120B', tag: 'Smart', desc: 'Deep reasoning & complex tasks' },
+  'openai/gpt-oss-20b': { name: 'GPT-OSS 20B', tag: 'Light', desc: 'Quick lightweight responses' },
+  'gemini-3.5-flash-lite': { name: 'Gemini 3.5 Flash Lite', tag: 'Fastest', desc: 'Speedy everyday assistant' },
+  'gemini-3.1-flash-lite': { name: 'Gemini 3.1 Flash Lite', tag: 'Fast', desc: 'Low-latency daily work' },
+  'gemini-3.6-flash': { name: 'Gemini 3.6 Flash', tag: 'Balanced', desc: 'Well-rounded general intelligence' },
+  'gemini-3.5-flash': { name: 'Gemini 3.5 Flash', tag: 'Reliable', desc: 'Consistent structured output' },
 }
 
 const MODES = [
   {
     id: 'general',
     label: 'General',
-    shortLabel: 'General',
-    subtitle: 'Writing, planning & productivity',
-    placeholder: 'Message AI Productivity Hub…',
+    headline: 'What can I help with?',
+    subtitle: 'Writing, planning & everyday productivity',
+    placeholder: 'Ask anything…',
     icon: Sparkles,
     starters: [
       { title: 'Morning routine', prompt: 'Create a focused 5-step morning productivity routine' },
       { title: 'Follow-up email', prompt: 'Draft a polite follow-up email after a client demo' },
-      { title: 'Work model pros & cons', prompt: 'Summarize the pros and cons of remote vs. hybrid work in a table' },
+      { title: 'Work comparison', prompt: 'Summarize the pros and cons of remote vs. hybrid work in a table' },
     ],
   },
   {
     id: 'study',
-    label: 'Study & Quiz',
-    shortLabel: 'Study',
-    subtitle: 'Tutor, breakdowns & quizzes',
+    label: 'Study',
+    headline: 'What are we learning today?',
+    subtitle: 'Clear explanations, flashcards & practice quizzes',
     placeholder: 'Ask to explain a topic, quiz you, or make flashcards…',
     icon: BookOpen,
     starters: [
@@ -99,9 +92,9 @@ const MODES = [
   },
   {
     id: 'coding',
-    label: 'Website & Coding',
-    shortLabel: 'Coding',
-    subtitle: 'React, APIs, CSS & debugging',
+    label: 'Coding',
+    headline: 'What are we building?',
+    subtitle: 'React components, APIs, CSS & debugging',
     placeholder: 'Describe a feature, component, bug, or architecture question…',
     icon: Code2,
     starters: [
@@ -112,17 +105,38 @@ const MODES = [
   },
 ]
 
+function normalizeProvider(raw, fallbackProvider) {
+  if (raw === 'groq' || raw === 'gemini') return raw
+  if (fallbackProvider === 'gemini') return 'gemini'
+  return 'groq'
+}
+
+function getModelMeta(modelId) {
+  return MODEL_DETAILS[modelId] || { name: modelId, tag: '', desc: '' }
+}
+
 function makeId(prefix = 'id') {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
 }
 
 function buildChatTitle(text) {
   const clean = text.replace(/\s+/g, ' ').trim()
-  return clean.length > 44 ? `${clean.slice(0, 44)}…` : clean || 'New Chat'
+  return clean.length > 42 ? `${clean.slice(0, 42)}…` : clean || 'New Chat'
 }
 
 function formatTime(date = new Date()) {
   return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+}
+
+function getChatGroupLabel(timestamp) {
+  if (!timestamp) return 'Recent'
+  const now = new Date()
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
+  const oneDay = 86400000
+  if (timestamp >= startOfToday) return 'Today'
+  if (timestamp >= startOfToday - oneDay) return 'Yesterday'
+  if (timestamp >= startOfToday - oneDay * 7) return 'Previous 7 Days'
+  return 'Earlier'
 }
 
 function createChatMessage({ role, content = '', model, provider }) {
@@ -233,6 +247,17 @@ function waitWithAbort(ms, signal) {
   })
 }
 
+function BrandEmblem({ size = 16 }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <path
+        d="M12 2L14.4 9.6L22 12L14.4 14.4L12 22L9.6 14.4L2 12L9.6 9.6L12 2Z"
+        fill="currentColor"
+      />
+    </svg>
+  )
+}
+
 function CodeBlock({ className, children, ...props }) {
   const [copied, setCopied] = useState(false)
   const languageMatch = /language-([\w-]+)/.exec(className || '')
@@ -260,13 +285,129 @@ function CodeBlock({ className, children, ...props }) {
       <div className="code-block-header">
         <span className="code-lang">{language}</span>
         <button type="button" className="copy-code-btn" onClick={handleCopy}>
-          {copied ? <Check size={13} /> : <Copy size={13} />}
-          {copied ? 'Copied' : 'Copy'}
+          {copied ? <Check size={12} /> : <Copy size={12} />}
+          <span>{copied ? 'Copied' : 'Copy'}</span>
         </button>
       </div>
       <pre>
         <code className={className} {...props}>{children}</code>
       </pre>
+    </div>
+  )
+}
+
+function ModelPicker({
+  selectedProvider,
+  activeModel,
+  modelCatalog,
+  availableProviders,
+  customKeys,
+  isStreaming,
+  onSelect,
+}) {
+  const [open, setOpen] = useState(false)
+  const containerRef = useRef(null)
+  const activeMeta = getModelMeta(activeModel)
+  const isOpen = open && !isStreaming
+
+  useEffect(() => {
+    if (!isOpen) return undefined
+    const handleOutside = (e) => {
+      if (containerRef.current && !containerRef.current.contains(e.target)) {
+        setOpen(false)
+      }
+    }
+    const handleEscape = (e) => {
+      if (e.key === 'Escape') setOpen(false)
+    }
+    document.addEventListener('mousedown', handleOutside)
+    document.addEventListener('keydown', handleEscape)
+    return () => {
+      document.removeEventListener('mousedown', handleOutside)
+      document.removeEventListener('keydown', handleEscape)
+    }
+  }, [isOpen])
+
+  return (
+    <div className="model-picker" ref={containerRef}>
+      <button
+        type="button"
+        className={`model-picker-trigger ${isOpen ? 'open' : ''}`}
+        onClick={() => !isStreaming && setOpen((prev) => !prev)}
+        disabled={isStreaming}
+        aria-haspopup="listbox"
+        aria-expanded={isOpen}
+        aria-label="Choose AI model"
+      >
+        <span className="model-picker-icon" data-provider={selectedProvider}>
+          {selectedProvider === 'groq' ? <Zap size={13} /> : <Sparkles size={13} />}
+        </span>
+        <span className="model-picker-label">{activeMeta.name}</span>
+        {isStreaming ? (
+          <span className="streaming-pill">
+            <span className="streaming-pill-dot" />
+            live
+          </span>
+        ) : (
+          <ChevronDown size={13} className="model-picker-chevron" />
+        )}
+      </button>
+
+      {isOpen && (
+        <div className="model-picker-menu" role="listbox" aria-label="Available AI models">
+          {PROVIDERS.map((provider, pIdx) => {
+            const models = modelCatalog[provider.id] || DEFAULT_MODEL_CATALOG[provider.id]
+            const hasServerKey = availableProviders[provider.id]
+            const hasCustomKey = Boolean(customKeys[provider.id])
+
+            return (
+              <div key={provider.id} className={`model-group ${pIdx > 0 ? 'divided' : ''}`}>
+                <div className="model-group-header">
+                  <span className="model-group-title">
+                    {provider.id === 'groq' ? <Zap size={11} /> : <Sparkles size={11} />}
+                    <span>{provider.label}</span>
+                  </span>
+                  {!hasServerKey && (
+                    <span className={`model-group-badge ${hasCustomKey ? 'saved' : 'warn'}`}>
+                      {hasCustomKey ? 'Browser key' : 'Needs key'}
+                    </span>
+                  )}
+                </div>
+
+                <div className="model-group-items">
+                  {models.map((modelId) => {
+                    const meta = getModelMeta(modelId)
+                    const isSelected =
+                      selectedProvider === provider.id && activeModel === modelId
+                    return (
+                      <button
+                        key={modelId}
+                        type="button"
+                        role="option"
+                        aria-selected={isSelected}
+                        className={`model-option ${isSelected ? 'selected' : ''}`}
+                        onClick={() => {
+                          onSelect(provider.id, modelId)
+                          setOpen(false)
+                        }}
+                      >
+                        <span className="model-option-main">
+                          <span className="model-option-name-row">
+                            <span className="model-option-name">{meta.name}</span>
+                            {meta.tag && <span className="model-option-tag">{meta.tag}</span>}
+                          </span>
+                          {meta.desc && <span className="model-option-desc">{meta.desc}</span>}
+                        </span>
+                        {isSelected && <Check size={14} className="model-option-check" />}
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+            )
+          })}
+        </div>
+      )}
     </div>
   )
 }
@@ -281,6 +422,7 @@ function MessageRow({
 }) {
   const [copied, setCopied] = useState(false)
   const modeMeta = MODES.find((m) => m.id === modeId) || MODES[0]
+  const ModeIcon = modeMeta.icon
 
   const handleCopy = async () => {
     if (!message.content) return
@@ -299,19 +441,17 @@ function MessageRow({
         <div className="user-bubble">
           <div className="user-bubble-text">{message.content}</div>
         </div>
-        <div className="msg-avatar msg-avatar-user" aria-hidden="true">
-          <User size={15} />
-        </div>
       </div>
     )
   }
 
   const providerTag = message.provider === 'gemini' ? 'Gemini' : 'Groq'
+  const modelLabel = message.model ? getModelMeta(message.model).name : ''
 
   return (
     <div className="msg-row msg-row-assistant">
       <div className="msg-avatar msg-avatar-ai" data-mode={modeId} aria-hidden="true">
-        <Sparkles size={15} />
+        <ModeIcon size={14} />
       </div>
       <div className="assistant-body">
         {message.content ? (
@@ -321,39 +461,44 @@ function MessageRow({
               rehypePlugins={[rehypeHighlight]}
               components={{
                 code: CodeBlock,
+                table: ({ children }) => (
+                  <div className="table-scroll">
+                    <table>{children}</table>
+                  </div>
+                ),
                 a: (props) => <a {...props} target="_blank" rel="noopener noreferrer" />,
               }}
             >
               {message.content}
             </ReactMarkdown>
-            {isStreamingThis && <span className="cursor-blink">▌</span>}
+            {isStreamingThis && <span className="cursor-blink" aria-hidden="true" />}
           </div>
         ) : isStreamingThis ? (
           <div className="loading-state">
             <div className="loading-title">
-              <Loader2 size={16} className="spin" />
-              <span>{message.statusText || `Thinking in ${modeMeta.label} mode…`}</span>
+              <Loader2 size={15} className="spin" />
+              <span>{message.statusText || 'Thinking…'}</span>
             </div>
-            <div className="skeleton-line" style={{ width: '78%' }} />
-            <div className="skeleton-line" style={{ width: '56%' }} />
+            <div className="skeleton-line" style={{ width: '72%' }} />
+            <div className="skeleton-line" style={{ width: '48%' }} />
           </div>
         ) : null}
 
         {!isStreamingThis && message.content && (
-          <div className="msg-actions">
+          <div className={`msg-actions ${isLastAssistant ? 'always-visible' : ''}`}>
             <button type="button" className="msg-action-btn" onClick={handleCopy}>
-              {copied ? <Check size={13} /> : <Copy size={13} />}
-              {copied ? 'Copied' : 'Copy'}
+              {copied ? <Check size={12.5} /> : <Copy size={12.5} />}
+              <span>{copied ? 'Copied' : 'Copy'}</span>
             </button>
             {isLastAssistant && canRegenerate && (
               <button type="button" className="msg-action-btn" onClick={onRegenerate}>
-                <RotateCcw size={13} />
-                Regenerate
+                <RotateCcw size={12.5} />
+                <span>Regenerate</span>
               </button>
             )}
-            {message.model && (
+            {modelLabel && (
               <span className="msg-model-meta">
-                {providerTag} · {message.model}
+                {providerTag} · {modelLabel}
               </span>
             )}
           </div>
@@ -380,6 +525,7 @@ export default function App() {
   const [keyDraft, setKeyDraft] = useState('')
   const [error, setError] = useState('')
   const [sidebarOpen, setSidebarOpen] = useState(false)
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
   const [showScrollBtn, setShowScrollBtn] = useState(false)
   const [installPrompt, setInstallPrompt] = useState(null)
   const [isStandalone, setIsStandalone] = useState(() =>
@@ -401,9 +547,26 @@ export default function App() {
   const isStreaming = Boolean(streamingChatId)
   const activeChat = chats.find((c) => c.id === activeChatId) || null
   const activeMessages = activeChat?.messages || []
+  const isEmptyChat = activeMessages.length === 0
   const lastMessageContent = activeMessages[activeMessages.length - 1]?.content
   const currentMode = MODES.find((m) => m.id === selectedMode) || MODES[0]
   const CurrentModeIcon = currentMode.icon
+
+  const groupedChats = useMemo(() => {
+    const sorted = [...chats].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+    const groups = []
+    const groupMap = new Map()
+    for (const chat of sorted) {
+      const label = getChatGroupLabel(chat.updatedAt)
+      if (!groupMap.has(label)) {
+        const list = []
+        groupMap.set(label, list)
+        groups.push({ label, items: list })
+      }
+      groupMap.get(label).push(chat)
+    }
+    return groups
+  }, [chats])
 
   // Persist chats to localStorage
   useEffect(() => {
@@ -511,14 +674,14 @@ export default function App() {
 
   // Scroll along with streamed tokens if user hasn't scrolled up
   useEffect(() => {
-    if (autoScrollRef.current && threadRef.current) {
+    if (!isEmptyChat && autoScrollRef.current && threadRef.current) {
       threadRef.current.scrollTop = threadRef.current.scrollHeight
     }
-  }, [activeMessages.length, lastMessageContent])
+  }, [isEmptyChat, activeMessages.length, lastMessageContent])
 
   const handleThreadScroll = () => {
     const el = threadRef.current
-    if (!el) return
+    if (!el || isEmptyChat) return
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight
     const nearBottom = distanceFromBottom < 80
     autoScrollRef.current = nearBottom
@@ -542,13 +705,22 @@ export default function App() {
     }
   }
 
+  const toggleSidebar = () => {
+    if (typeof window !== 'undefined' && window.innerWidth <= 900) {
+      setSidebarOpen((prev) => !prev)
+    } else {
+      setSidebarCollapsed((prev) => !prev)
+    }
+  }
+
   const startNewChat = () => {
     stopStreaming()
     setActiveChatId(null)
     setError('')
     setPrompt('')
+    setShowScrollBtn(false)
     setSidebarOpen(false)
-    textareaRef.current?.focus()
+    setTimeout(() => textareaRef.current?.focus(), 0)
   }
 
   const selectChat = (chat) => {
@@ -565,6 +737,7 @@ export default function App() {
       setSelectedModels((prev) => ({ ...prev, [prov]: candidateModel }))
     }
     setError('')
+    setShowScrollBtn(false)
     setSidebarOpen(false)
     autoScrollRef.current = true
   }
@@ -587,38 +760,21 @@ export default function App() {
         prev.map((c) => (c.id === activeChatId ? { ...c, mode: modeId } : c))
       )
     }
-    setSidebarOpen(false)
+    textareaRef.current?.focus()
   }
 
-  const handleProviderChange = (providerId) => {
+  const handleSelectModel = (providerId, modelId) => {
     if (isStreaming) return
     userPickedProviderRef.current = true
     setSelectedProvider(providerId)
+    setSelectedModels((prev) => ({ ...prev, [providerId]: modelId }))
     setError('')
-    const nextCatalog = modelCatalog[providerId] || DEFAULT_MODEL_CATALOG[providerId]
-    const nextModel = nextCatalog.includes(selectedModels[providerId])
-      ? selectedModels[providerId]
-      : nextCatalog[0]
     if (activeChatId) {
       setChats((prev) =>
         prev.map((c) =>
           c.id === activeChatId
-            ? { ...c, providerPreference: providerId, modelPreference: nextModel }
+            ? { ...c, providerPreference: providerId, modelPreference: modelId }
             : c
-        )
-      )
-    }
-  }
-
-  const handleModelChange = (modelId) => {
-    if (isStreaming) return
-    userPickedProviderRef.current = true
-    setSelectedModels((prev) => ({ ...prev, [selectedProvider]: modelId }))
-    setError('')
-    if (activeChatId) {
-      setChats((prev) =>
-        prev.map((c) =>
-          c.id === activeChatId ? { ...c, modelPreference: modelId } : c
         )
       )
     }
@@ -715,7 +871,7 @@ export default function App() {
           ? body.detail.map((i) => i?.msg || JSON.stringify(i)).join('; ')
           : body?.detail
         if (!detail && wakeStatuses.has(res.status) && !USE_LOCAL_BACKEND_ORIGIN) {
-          throw new Error('Server is still waking up on Render — tap Retry in a few seconds.')
+          throw new Error('Server is still waking up — tap Retry in a few seconds.')
         }
         throw new Error(detail || `Request failed: ${res.status}`)
       }
@@ -773,7 +929,7 @@ export default function App() {
       const msg =
         err instanceof TypeError
           ? USE_LOCAL_BACKEND_ORIGIN
-            ? 'Could not reach the backend server. Make sure FastAPI is running on port 8000.'
+            ? 'Could not reach the backend server on port 8000.'
             : 'Server is waking up or unreachable — tap Retry in a few seconds.'
           : err.message || 'Failed to generate response.'
       setError(msg)
@@ -920,6 +1076,10 @@ export default function App() {
   const activeProviderReady =
     availableProviders[selectedProvider] || Boolean(customKeys[selectedProvider])
 
+  const fallbackProvider = selectedProvider === 'gemini' ? 'groq' : 'gemini'
+  const canSwitchToFallback =
+    availableProviders[fallbackProvider] || Boolean(customKeys[fallbackProvider])
+
   const lastAssistantId = [...activeMessages]
     .reverse()
     .find((m) => m.role === 'assistant')?.id
@@ -936,74 +1096,34 @@ export default function App() {
 
       {/* Sidebar */}
       <aside
-        className={`sidebar ${sidebarOpen ? 'open' : ''}`}
-        aria-label="Chats and AI modes"
+        className={`sidebar ${sidebarOpen ? 'open' : ''} ${sidebarCollapsed ? 'collapsed' : ''}`}
+        aria-label="Conversation history"
       >
         <div className="sidebar-top">
-          <div className="brand">
-            <div className="brand-icon" aria-hidden="true">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
-                <path
-                  d="M12 2L14.4 9.6L22 12L14.4 14.4L12 22L9.6 14.4L2 12L9.6 9.6L12 2Z"
-                  fill="currentColor"
-                />
-              </svg>
-            </div>
-            <div className="brand-text">
-              <h1 className="brand-title">AI Productivity Hub</h1>
-            </div>
-          </div>
+          <button type="button" className="brand" onClick={startNewChat} title="New chat">
+            <span className="brand-icon">
+              <BrandEmblem size={15} />
+            </span>
+            <span className="brand-title">AI Productivity Hub</span>
+          </button>
           <button
             type="button"
             className="mobile-close-btn"
             onClick={() => setSidebarOpen(false)}
             aria-label="Close sidebar"
           >
-            <X size={18} />
+            <X size={16} />
           </button>
         </div>
 
-        <button
-          type="button"
-          className="new-chat-btn"
-          onClick={startNewChat}
-        >
-          <Plus size={16} />
-          <span>New Chat</span>
+        <button type="button" className="new-chat-btn" onClick={startNewChat}>
+          <SquarePen size={15} />
+          <span>New chat</span>
         </button>
-
-        <div>
-          <div className="sidebar-section-label">Mode</div>
-          <nav className="mode-list" aria-label="AI Modes">
-            {MODES.map((mode) => {
-              const Icon = mode.icon
-              return (
-                <button
-                  key={mode.id}
-                  type="button"
-                  data-mode={mode.id}
-                  className={`mode-button ${mode.id === selectedMode ? 'active' : ''}`}
-                  onClick={() => handleModeChange(mode.id)}
-                  disabled={isStreaming}
-                >
-                  <span className="mode-button-icon">
-                    <Icon size={16} />
-                  </span>
-                  <span className="mode-button-text">
-                    <span className="mode-button-title">{mode.label}</span>
-                    <span className="mode-button-desc">{mode.subtitle}</span>
-                  </span>
-                </button>
-              )
-            })}
-          </nav>
-        </div>
 
         <div className="history-section">
           <div className="history-header">
-            <span className="sidebar-section-label" style={{ marginBottom: 0 }}>
-              Chats
-            </span>
+            <span className="sidebar-section-label">Chats</span>
             {chats.length > 0 && (
               <button
                 type="button"
@@ -1014,45 +1134,45 @@ export default function App() {
                   setActiveChatId(null)
                 }}
               >
-                Clear all
+                Clear
               </button>
             )}
           </div>
+
           <div className="history-list">
             {chats.length === 0 ? (
-              <p className="history-empty">No saved conversations yet.</p>
+              <p className="history-empty">Your conversations will appear here.</p>
             ) : (
-              chats.map((chat) => (
-                <div
-                  key={chat.id}
-                  role="button"
-                  tabIndex={0}
-                  className={`history-item ${chat.id === activeChatId ? 'active' : ''}`}
-                  onClick={() => selectChat(chat)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault()
-                      selectChat(chat)
-                    }
-                  }}
-                >
-                  <span className={`history-mode-dot`} data-mode={chat.mode || 'general'} />
-                  <span className="history-item-content">
-                    <span className="history-item-title">{chat.title}</span>
-                    <span className="history-item-meta">
-                      {MODES.find((m) => m.id === chat.mode)?.shortLabel || 'General'} ·{' '}
-                      {chat.messages.length} msgs
-                    </span>
-                  </span>
-                  <button
-                    type="button"
-                    className="history-delete-btn"
-                    onClick={(e) => deleteChat(e, chat.id)}
-                    aria-label={`Delete ${chat.title}`}
-                    title="Delete chat"
-                  >
-                    <Trash2 size={13} />
-                  </button>
+              groupedChats.map((group) => (
+                <div key={group.label} className="history-group">
+                  <div className="history-group-label">{group.label}</div>
+                  {group.items.map((chat) => (
+                    <div
+                      key={chat.id}
+                      role="button"
+                      tabIndex={0}
+                      className={`history-item ${chat.id === activeChatId ? 'active' : ''}`}
+                      onClick={() => selectChat(chat)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault()
+                          selectChat(chat)
+                        }
+                      }}
+                    >
+                      <span className="history-mode-dot" data-mode={chat.mode || 'general'} />
+                      <span className="history-item-title">{chat.title}</span>
+                      <button
+                        type="button"
+                        className="history-delete-btn"
+                        onClick={(e) => deleteChat(e, chat.id)}
+                        aria-label={`Delete ${chat.title}`}
+                        title="Delete chat"
+                      >
+                        <Trash2 size={13} />
+                      </button>
+                    </div>
+                  ))}
                 </div>
               ))
             )}
@@ -1062,36 +1182,38 @@ export default function App() {
         {installPrompt && !isStandalone && (
           <div className="sidebar-footer">
             <button type="button" className="install-app-btn" onClick={handleInstallApp}>
-              <Download size={15} />
+              <Download size={14} />
               <span>Install App</span>
             </button>
           </div>
         )}
       </aside>
 
-      {/* Main Chat App Workspace */}
+      {/* Main Workspace */}
       <main className="workspace">
         <header className="app-topbar">
           <div className="topbar-left">
             <button
               type="button"
-              className="menu-toggle-btn"
-              onClick={() => setSidebarOpen(true)}
-              aria-label="Open sidebar"
+              className="topbar-icon-btn"
+              onClick={toggleSidebar}
+              aria-label="Toggle sidebar"
+              title="Toggle sidebar"
             >
-              <Menu size={19} />
+              <PanelLeft size={17} />
             </button>
-            <div className="workspace-mode-badge" data-mode={currentMode.id}>
-              <CurrentModeIcon size={17} />
-            </div>
-            <div className="topbar-title-group">
-              <h2 className="topbar-title">
-                {activeChat ? activeChat.title : `${currentMode.label} Chat`}
-              </h2>
-              <span className="topbar-subtitle">
-                {currentMode.label}
-              </span>
-            </div>
+            <button
+              type="button"
+              className={`topbar-icon-btn topbar-newchat-btn ${sidebarCollapsed ? 'show-desktop' : ''}`}
+              onClick={startNewChat}
+              aria-label="New chat"
+              title="New chat"
+            >
+              <SquarePen size={16} />
+            </button>
+            <h2 className="topbar-title">
+              {activeChat ? activeChat.title : sidebarCollapsed ? 'AI Productivity Hub' : ''}
+            </h2>
           </div>
 
           <div className="topbar-right">
@@ -1105,50 +1227,30 @@ export default function App() {
                 <span>Install</span>
               </button>
             )}
-            <div className="provider-switcher" role="group" aria-label="Choose AI provider">
-              {PROVIDERS.map((p) => (
-                <button
-                  key={p.id}
-                  type="button"
-                  data-provider={p.id}
-                  title={p.title}
-                  className={`provider-switch-btn ${selectedProvider === p.id ? 'active' : ''}`}
-                  onClick={() => handleProviderChange(p.id)}
-                  disabled={isStreaming}
-                >
-                  {p.id === 'groq' ? <Zap size={12} /> : <Sparkles size={12} />}
-                  <span>{p.label}</span>
-                </button>
-              ))}
-            </div>
-            <label className="model-select-wrap" aria-label="Select AI model">
-              <Cpu size={12} />
-              <select
-                className="model-select"
-                value={activeModel}
-                onChange={(e) => handleModelChange(e.target.value)}
-                disabled={isStreaming}
-              >
-                {currentCatalog.map((m) => (
-                  <option key={m} value={m}>
-                    {MODEL_LABELS[m] || m}
-                  </option>
-                ))}
-              </select>
-              {isStreaming && <span className="streaming-badge">live</span>}
-            </label>
+            <ModelPicker
+              selectedProvider={selectedProvider}
+              activeModel={activeModel}
+              modelCatalog={modelCatalog}
+              availableProviders={availableProviders}
+              customKeys={customKeys}
+              isStreaming={isStreaming}
+              onSelect={handleSelectModel}
+            />
           </div>
         </header>
 
+        {/* Subtle Config / Connection Notices */}
         {backendState === 'ready' && !activeProviderReady && (
           <div className="topbar-alert">
             <div className="alert-banner warning key-banner" role="status">
-              <AlertCircle size={17} style={{ flexShrink: 0, marginTop: 1 }} />
+              <KeyRound size={15} className="alert-icon" />
               <div className="key-banner-body">
                 <span>
-                  <code>{selectedProvider === 'gemini' ? 'GEMINI_API_KEY' : 'GROQ_API_KEY'}</code>{' '}
-                  is not set on this server yet. Add it in Render Environment (for all devices),
-                  or paste a key here for this browser:
+                  {selectedProvider === 'gemini' ? 'Gemini' : 'Groq'} isn&apos;t configured on
+                  this server yet. Paste your own API key for this browser
+                  {canSwitchToFallback
+                    ? `, or switch back to ${fallbackProvider === 'groq' ? 'Groq' : 'Gemini'}.`
+                    : '.'}
                 </span>
                 <form className="key-inline-form" onSubmit={handleSaveCustomKey}>
                   <input
@@ -1160,8 +1262,22 @@ export default function App() {
                     aria-label="API key override"
                   />
                   <button type="submit" className="key-inline-btn" disabled={!keyDraft.trim()}>
-                    Use Key
+                    Save Key
                   </button>
+                  {canSwitchToFallback && (
+                    <button
+                      type="button"
+                      className="key-switch-btn"
+                      onClick={() =>
+                        handleSelectModel(
+                          fallbackProvider,
+                          (modelCatalog[fallbackProvider] || DEFAULT_MODEL_CATALOG[fallbackProvider])[0]
+                        )
+                      }
+                    >
+                      Use {fallbackProvider === 'groq' ? 'Groq' : 'Gemini'}
+                    </button>
+                  )}
                 </form>
               </div>
             </div>
@@ -1191,144 +1307,167 @@ export default function App() {
         {backendState === 'warn' && (
           <div className="topbar-alert">
             <div className="alert-banner warning" role="status">
-              <AlertCircle size={17} style={{ flexShrink: 0, marginTop: 1 }} />
+              <AlertCircle size={16} className="alert-icon" />
               <span>
-                No API key configured. Add <code>GROQ_API_KEY</code> (free at{' '}
+                No server API key configured. Add <code>GROQ_API_KEY</code> (free at{' '}
                 <a href="https://console.groq.com" target="_blank" rel="noopener noreferrer">
                   console.groq.com
                 </a>
-                ) or <code>GEMINI_API_KEY</code> in <code>backend/.env</code>, then restart the server.
+                ) or <code>GEMINI_API_KEY</code> in <code>backend/.env</code>.
               </span>
             </div>
           </div>
         )}
 
-        {/* Scrollable Thread */}
-        <div
-          className="chat-thread"
-          ref={threadRef}
-          onScroll={handleThreadScroll}
-          aria-live="polite"
-        >
-          <div className="chat-thread-inner">
-            {activeMessages.length === 0 ? (
-              <div className="welcome-screen">
-                <div className="welcome-icon" data-mode={currentMode.id}>
-                  <CurrentModeIcon size={28} />
+        {/* Workspace Stage (Centered on Empty Chat, Docked During Conversation) */}
+        <div className={`workspace-stage ${isEmptyChat ? 'is-empty' : ''}`}>
+          <div
+            className="chat-thread"
+            ref={threadRef}
+            onScroll={handleThreadScroll}
+            aria-live="polite"
+          >
+            <div className="chat-thread-inner">
+              {isEmptyChat ? (
+                <div className="welcome-hero">
+                  <div className="welcome-icon" data-mode={currentMode.id}>
+                    <CurrentModeIcon size={21} />
+                  </div>
+                  <h1 className="welcome-title">{currentMode.headline}</h1>
+                  <p className="welcome-sub">{currentMode.subtitle}</p>
                 </div>
-                <h2 className="welcome-title">How can I help you today?</h2>
-                <p className="welcome-sub">
-                  You&apos;re in <strong>{currentMode.label}</strong> mode — {currentMode.subtitle.toLowerCase()}.
-                  Multi-turn memory keeps context across follow-up messages.
-                </p>
-
-                <div className="starter-grid">
-                  {currentMode.starters.map((s) => (
-                    <button
-                      key={s.title}
-                      type="button"
-                      className="starter-card"
-                      onClick={() => sendMessage(s.prompt)}
-                      disabled={isStreaming}
-                    >
-                      <span className="starter-card-head">
-                        <MessageSquare size={14} />
-                        <strong>{s.title}</strong>
-                      </span>
-                      <span className="starter-card-prompt">{s.prompt}</span>
-                    </button>
+              ) : (
+                <div className="message-list">
+                  {activeMessages.map((msg, idx) => (
+                    <MessageRow
+                      key={msg.id}
+                      message={msg}
+                      modeId={selectedMode}
+                      isStreamingThis={
+                        isStreaming && idx === activeMessages.length - 1 && msg.role === 'assistant'
+                      }
+                      isLastAssistant={msg.id === lastAssistantId}
+                      canRegenerate={!isStreaming}
+                      onRegenerate={handleRegenerate}
+                    />
                   ))}
                 </div>
-              </div>
-            ) : (
-              <div className="message-list">
-                {activeMessages.map((msg, idx) => (
-                  <MessageRow
-                    key={msg.id}
-                    message={msg}
-                    modeId={selectedMode}
-                    isStreamingThis={
-                      isStreaming && idx === activeMessages.length - 1 && msg.role === 'assistant'
-                    }
-                    isLastAssistant={msg.id === lastAssistantId}
-                    canRegenerate={!isStreaming}
-                    onRegenerate={handleRegenerate}
-                  />
+              )}
+            </div>
+
+            {!isEmptyChat && showScrollBtn && (
+              <button
+                type="button"
+                className="scroll-bottom-btn"
+                onClick={() => scrollToBottom('smooth')}
+                aria-label="Scroll to latest message"
+              >
+                <ArrowDown size={15} />
+              </button>
+            )}
+          </div>
+
+          <div className="composer-dock">
+            <div className="composer-dock-inner">
+              {error && (
+                <div className="alert-banner error" role="alert">
+                  <AlertCircle size={16} className="alert-icon" />
+                  <span className="alert-text">{error}</span>
+                  {activeMessages.length > 0 && !isStreaming && (
+                    <button
+                      type="button"
+                      className="alert-retry-btn"
+                      onClick={handleRegenerate}
+                    >
+                      <RotateCcw size={12} />
+                      <span>Retry</span>
+                    </button>
+                  )}
+                </div>
+              )}
+
+              <form className="chat-composer" onSubmit={handleSubmit}>
+                <textarea
+                  ref={textareaRef}
+                  rows={1}
+                  className="chat-textarea"
+                  value={prompt}
+                  onChange={(e) => setPrompt(e.target.value)}
+                  onKeyDown={handleKeyDown}
+                  placeholder={currentMode.placeholder}
+                  aria-label="Message input"
+                  disabled={isStreaming}
+                  autoFocus
+                />
+
+                <div className="composer-toolbar">
+                  <div className="mode-pills" role="group" aria-label="Assistant mode">
+                    {MODES.map((mode) => {
+                      const Icon = mode.icon
+                      const active = mode.id === selectedMode
+                      return (
+                        <button
+                          key={mode.id}
+                          type="button"
+                          data-mode={mode.id}
+                          title={mode.subtitle}
+                          className={`mode-pill ${active ? 'active' : ''}`}
+                          onClick={() => handleModeChange(mode.id)}
+                          disabled={isStreaming}
+                        >
+                          <Icon size={13} />
+                          <span>{mode.label}</span>
+                        </button>
+                      )
+                    })}
+                  </div>
+
+                  <div className="chat-composer-actions">
+                    {isStreaming ? (
+                      <button
+                        type="button"
+                        className="composer-circle-btn stop"
+                        onClick={stopStreaming}
+                        aria-label="Stop generating"
+                        title="Stop generating"
+                      >
+                        <Square size={12} fill="currentColor" />
+                      </button>
+                    ) : (
+                      <button
+                        type="submit"
+                        className="composer-circle-btn send"
+                        disabled={!prompt.trim()}
+                        aria-label="Send message"
+                        title="Send message"
+                      >
+                        <ArrowUp size={16} strokeWidth={2.4} />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </form>
+            </div>
+          </div>
+
+          {isEmptyChat && (
+            <div className="starter-wrap">
+              <div className="starter-grid">
+                {currentMode.starters.map((s) => (
+                  <button
+                    key={s.title}
+                    type="button"
+                    className="starter-card"
+                    onClick={() => sendMessage(s.prompt)}
+                    disabled={isStreaming}
+                  >
+                    <span className="starter-card-title">{s.title}</span>
+                    <span className="starter-card-prompt">{s.prompt}</span>
+                  </button>
                 ))}
               </div>
-            )}
-          </div>
-
-          {showScrollBtn && (
-            <button
-              type="button"
-              className="scroll-bottom-btn"
-              onClick={() => scrollToBottom('smooth')}
-              aria-label="Scroll to latest message"
-            >
-              <ArrowDown size={16} />
-            </button>
+            </div>
           )}
-        </div>
-
-        {/* Sticky Bottom Composer */}
-        <div className="composer-dock">
-          <div className="composer-dock-inner">
-            {error && (
-              <div className="alert-banner error" role="alert">
-                <AlertCircle size={17} style={{ flexShrink: 0, marginTop: 1 }} />
-                <span className="alert-text">{error}</span>
-                {activeMessages.length > 0 && !isStreaming && (
-                  <button
-                    type="button"
-                    className="alert-retry-btn"
-                    onClick={handleRegenerate}
-                  >
-                    <RotateCcw size={13} />
-                    Retry
-                  </button>
-                )}
-              </div>
-            )}
-
-            <form className="chat-composer" onSubmit={handleSubmit}>
-              <textarea
-                ref={textareaRef}
-                rows={1}
-                className="chat-textarea"
-                value={prompt}
-                onChange={(e) => setPrompt(e.target.value)}
-                onKeyDown={handleKeyDown}
-                placeholder={currentMode.placeholder}
-                aria-label="Message input"
-                disabled={isStreaming}
-              />
-              <div className="chat-composer-actions">
-                {isStreaming ? (
-                  <button
-                    type="button"
-                    className="composer-circle-btn stop"
-                    onClick={stopStreaming}
-                    aria-label="Stop generating"
-                    title="Stop generating"
-                  >
-                    <Square size={14} fill="currentColor" />
-                  </button>
-                ) : (
-                  <button
-                    type="submit"
-                    className="composer-circle-btn send"
-                    disabled={!prompt.trim()}
-                    aria-label="Send message"
-                    title="Send message"
-                  >
-                    <ArrowUp size={17} strokeWidth={2.4} />
-                  </button>
-                )}
-              </div>
-            </form>
-
-          </div>
         </div>
       </main>
     </div>
