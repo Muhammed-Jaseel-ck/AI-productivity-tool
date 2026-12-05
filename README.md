@@ -11,6 +11,7 @@ A full-stack, installable **PWA** AI chat workbench powered by a **Python FastAP
 - **Multi-Turn Chat & Saved Conversations**: Remembers context across follow-up turns (`messages` history) and saves chats locally across refreshes.
 - **Ultra-Fast Streaming Responses**: Uses Groq (`qwen/qwen3.8-27b`, with `openai/gpt-oss-120b` / `openai/gpt-oss-20b`), DeepSeek via TokenRouter (`deepseek/deepseek-v4.1-flash-1017-free`, `deepseek/deepseek-v4.1-flash`, `deepseek/deepseek-v4-flash-0731`), and Gemini models over Server-Sent Events (`/api/generate/stream`) plus a standard JSON endpoint (`/api/generate`).
 - **All-File & Image Uploads (up to 50 MB)**: Attach images, PDFs, any code/config file (`py`, `js`, `ts`, `tsx`, `dart`, `kt`, `Dockerfile`, `ipynb`, `svg`, etc.), Office docs (`docx`, `xlsx`, `pptx`, `odt`), CSV/JSON, and `.zip` code archives via the paperclip button, drag-and-drop, or clipboard paste (`Ctrl+V`).
+- **Voice Input (Malayalam & English)**: Tap the microphone button to speak in **Malayalam (`മലയാളം`)**, **English**, or **Auto-detect** powered by Groq Whisper (`whisper-large-v3`) with Gemini audio fallback.
 
 ## Deploy Online for Free (Render — Permanent HTTPS Link)
 

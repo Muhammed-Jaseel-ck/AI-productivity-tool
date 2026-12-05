@@ -20,6 +20,7 @@ import {
   KeyRound,
   Loader2,
   Maximize2,
+  Mic,
   PanelLeft,
   Paperclip,
   RotateCcw,
@@ -40,12 +41,24 @@ const API_BASE_URL = USE_LOCAL_BACKEND_ORIGIN ? 'http://127.0.0.1:8000' : ''
 const STREAM_ENDPOINT = `${API_BASE_URL}/api/generate/stream`
 const IMAGE_ENDPOINT = `${API_BASE_URL}/api/image`
 const EXTRACT_ENDPOINT = `${API_BASE_URL}/api/files/extract`
+const TRANSCRIBE_ENDPOINT = `${API_BASE_URL}/api/transcribe`
 const HEALTH_ENDPOINT = `${API_BASE_URL}/api/health`
 const STORAGE_KEY = 'ai_hub_chats_v1'
 const KEYS_STORAGE_KEY = 'ai_hub_custom_keys_v1'
 const MAX_SAVED_CHATS = 30
 const MAX_CONTEXT_TURNS = 30
 const MAX_ATTACHMENTS = 4
+const SPEECH_LANGUAGES = [
+  { id: 'auto', label: 'Auto', title: 'Auto-detect Malayalam or English' },
+  { id: 'en', label: 'EN', title: 'English speech-to-text' },
+  { id: 'ml', label: 'മലയാളം', title: 'Malayalam speech-to-text' },
+]
+
+function formatDuration(seconds) {
+  const mins = Math.floor(seconds / 60)
+  const secs = seconds % 60
+  return `${mins}:${secs < 10 ? '0' : ''}${secs}`
+}
 const CODE_EXTENSION_RE =
   /\.(c|cpp|cc|cxx|h|hpp|cs|fs|vb|py|pyw|ipynb|js|jsx|mjs|cjs|ts|tsx|mts|cts|vue|svelte|astro|html|htm|css|scss|sass|less|json|jsonc|json5|jsonl|xml|svg|yaml|yml|toml|ini|conf|cfg|env|sql|graphql|gql|prisma|proto|sh|bash|zsh|fish|ps1|psm1|bat|cmd|java|kt|kts|scala|groovy|gradle|go|rs|zig|nim|dart|swift|rb|php|pl|lua|r|jl|ex|exs|erl|hs|ml|clj|tf|tfvars|hcl|dockerfile|makefile|cmake|lock)$/i
 const CODE_BASENAMES = new Set([
@@ -981,11 +994,20 @@ export default function App() {
   const [attachments, setAttachments] = useState([])
   const [uploadingCount, setUploadingCount] = useState(0)
   const [isDragging, setIsDragging] = useState(false)
+  const [speechLang, setSpeechLang] = useState('auto')
+  const [isRecording, setIsRecording] = useState(false)
+  const [recordingSeconds, setRecordingSeconds] = useState(0)
+  const [isTranscribing, setIsTranscribing] = useState(false)
 
   const abortRef = useRef(null)
   const threadRef = useRef(null)
   const textareaRef = useRef(null)
   const fileInputRef = useRef(null)
+  const mediaRecorderRef = useRef(null)
+  const mediaStreamRef = useRef(null)
+  const audioChunksRef = useRef([])
+  const discardRecordingRef = useRef(false)
+  const recordTimerRef = useRef(null)
   const autoScrollRef = useRef(true)
   const userPickedProviderRef = useRef(false)
 
@@ -1184,8 +1206,172 @@ export default function App() {
     }
   }
 
+  const stopMicTracks = useCallback(() => {
+    clearInterval(recordTimerRef.current)
+    recordTimerRef.current = null
+    if (mediaStreamRef.current) {
+      mediaStreamRef.current.getTracks().forEach((t) => t.stop())
+      mediaStreamRef.current = null
+    }
+  }, [])
+
+  useEffect(() => () => {
+    discardRecordingRef.current = true
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      mediaRecorderRef.current.stop()
+    }
+    stopMicTracks()
+  }, [stopMicTracks])
+
+  const transcribeAudioBlob = async (blob, mimeType) => {
+    setIsTranscribing(true)
+    setError('')
+    try {
+      const buffer = await blob.arrayBuffer()
+      const res = await fetch(TRANSCRIBE_ENDPOINT, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          audio_base64: arrayBufferToBase64(buffer),
+          mime_type: mimeType || blob.type || 'audio/webm',
+          language: speechLang,
+          ...(customKeys.groq ? { api_key: customKeys.groq } : {}),
+        }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        throw new Error(data?.detail || `Transcription failed (${res.status})`)
+      }
+      const transcript = (data.text || '').trim()
+      if (!transcript) {
+        setError('No clear speech detected — try speaking a little closer to your microphone.')
+        return
+      }
+      setPrompt((prev) => {
+        const trimmedPrev = prev.trimEnd()
+        return trimmedPrev ? `${trimmedPrev} ${transcript}` : transcript
+      })
+      setTimeout(() => textareaRef.current?.focus(), 0)
+    } catch (err) {
+      setError(err.message || 'Could not transcribe audio.')
+    } finally {
+      setIsTranscribing(false)
+    }
+  }
+
+  const startRecording = async () => {
+    if (isRecording || isTranscribing || isStreaming) return
+    setError('')
+
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices?.getUserMedia ||
+      typeof MediaRecorder === 'undefined'
+    ) {
+      const SpeechRec =
+        typeof window !== 'undefined' &&
+        (window.SpeechRecognition || window.webkitSpeechRecognition)
+      if (!SpeechRec) {
+        setError('Microphone recording is not supported in this browser.')
+        return
+      }
+      const recognition = new SpeechRec()
+      recognition.lang = speechLang === 'ml' ? 'ml-IN' : 'en-US'
+      recognition.interimResults = false
+      recognition.onresult = (event) => {
+        const text = event.results?.[0]?.[0]?.transcript?.trim() || ''
+        if (text) {
+          setPrompt((prev) => (prev.trimEnd() ? `${prev.trimEnd()} ${text}` : text))
+        }
+      }
+      recognition.onerror = () => setError('Voice recognition failed or permission was denied.')
+      recognition.start()
+      return
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      mediaStreamRef.current = stream
+      const preferredTypes = [
+        'audio/webm;codecs=opus',
+        'audio/webm',
+        'audio/mp4',
+        'audio/ogg;codecs=opus',
+      ]
+      const supportedMime =
+        preferredTypes.find((type) => MediaRecorder.isTypeSupported?.(type)) || ''
+      const recorder = supportedMime
+        ? new MediaRecorder(stream, { mimeType: supportedMime })
+        : new MediaRecorder(stream)
+
+      audioChunksRef.current = []
+      discardRecordingRef.current = false
+      mediaRecorderRef.current = recorder
+
+      recorder.ondataavailable = (e) => {
+        if (e.data && e.data.size > 0) {
+          audioChunksRef.current.push(e.data)
+        }
+      }
+      recorder.onstop = async () => {
+        stopMicTracks()
+        setIsRecording(false)
+        const chunks = audioChunksRef.current
+        audioChunksRef.current = []
+        if (discardRecordingRef.current || chunks.length === 0) return
+        const finalMime = recorder.mimeType || supportedMime || 'audio/webm'
+        const blob = new Blob(chunks, { type: finalMime })
+        if (blob.size > 0) {
+          await transcribeAudioBlob(blob, finalMime)
+        }
+      }
+
+      recorder.start(250)
+      setIsRecording(true)
+      setRecordingSeconds(0)
+      clearInterval(recordTimerRef.current)
+      recordTimerRef.current = setInterval(() => {
+        setRecordingSeconds((sec) => {
+          if (sec + 1 >= 120) {
+            if (mediaRecorderRef.current?.state === 'recording') {
+              mediaRecorderRef.current.stop()
+            }
+            return 120
+          }
+          return sec + 1
+        })
+      }, 1000)
+    } catch (err) {
+      stopMicTracks()
+      setIsRecording(false)
+      setError(
+        err?.name === 'NotAllowedError'
+          ? 'Microphone permission was blocked. Allow mic access in browser settings and try again.'
+          : err?.message || 'Could not access microphone.'
+      )
+    }
+  }
+
+  const stopRecording = (discard = false) => {
+    discardRecordingRef.current = discard
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      mediaRecorderRef.current.stop()
+    } else {
+      stopMicTracks()
+      setIsRecording(false)
+    }
+  }
+
+  const cycleSpeechLanguage = () => {
+    setSpeechLang((prev) => {
+      const idx = SPEECH_LANGUAGES.findIndex((l) => l.id === prev)
+      return SPEECH_LANGUAGES[(idx + 1) % SPEECH_LANGUAGES.length].id
+    })
+  }
+
   const startNewChat = () => {
     stopStreaming()
+    if (isRecording) stopRecording(true)
     setActiveChatId(null)
     setError('')
     setPrompt('')
@@ -2235,6 +2421,48 @@ export default function App() {
                   aria-label="Upload files"
                 />
 
+                {isRecording && (
+                  <div className="recording-bar" role="status">
+                    <span className="recording-indicator">
+                      <span className="recording-dot" />
+                      <span>Listening</span>
+                      <span className="recording-time">{formatDuration(recordingSeconds)}</span>
+                    </span>
+                    <div className="recording-lang-pills" role="group" aria-label="Voice language">
+                      {SPEECH_LANGUAGES.map((lang) => (
+                        <button
+                          key={lang.id}
+                          type="button"
+                          className={`recording-lang-pill ${speechLang === lang.id ? 'active' : ''}`}
+                          onClick={() => setSpeechLang(lang.id)}
+                          title={lang.title}
+                        >
+                          {lang.label}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="recording-actions">
+                      <button
+                        type="button"
+                        className="recording-cancel-btn"
+                        onClick={() => stopRecording(true)}
+                        title="Cancel recording"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        className="recording-done-btn"
+                        onClick={() => stopRecording(false)}
+                        title="Stop and transcribe speech"
+                      >
+                        <Check size={12} />
+                        <span>Done</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 {(attachments.length > 0 || uploadingCount > 0) && (
                   <div className="composer-attachments">
                     {attachments.map((att) =>
@@ -2345,6 +2573,38 @@ export default function App() {
                   </div>
 
                   <div className="chat-composer-actions">
+                    <button
+                      type="button"
+                      className="speech-lang-btn"
+                      onClick={cycleSpeechLanguage}
+                      disabled={isStreaming || isTranscribing}
+                      title={`Voice language: ${(SPEECH_LANGUAGES.find((l) => l.id === speechLang) || SPEECH_LANGUAGES[0]).title} (click to switch Auto / EN / മലയാളം)`}
+                      aria-label="Switch voice input language"
+                    >
+                      {(SPEECH_LANGUAGES.find((l) => l.id === speechLang) || SPEECH_LANGUAGES[0]).label}
+                    </button>
+
+                    <button
+                      type="button"
+                      className={`mic-btn ${isRecording ? 'recording' : ''}`}
+                      onClick={() => (isRecording ? stopRecording(false) : startRecording())}
+                      disabled={isStreaming || isTranscribing}
+                      aria-label={isRecording ? 'Stop recording' : 'Voice input (Malayalam or English)'}
+                      title={
+                        isTranscribing
+                          ? 'Transcribing speech…'
+                          : isRecording
+                            ? 'Tap to finish recording'
+                            : 'Speak in Malayalam or English'
+                      }
+                    >
+                      {isTranscribing ? (
+                        <Loader2 size={15} className="spin" />
+                      ) : (
+                        <Mic size={15} />
+                      )}
+                    </button>
+
                     {isStreaming ? (
                       <button
                         type="button"
@@ -2359,7 +2619,12 @@ export default function App() {
                       <button
                         type="submit"
                         className="composer-circle-btn send"
-                        disabled={(!prompt.trim() && attachments.length === 0) || uploadingCount > 0}
+                        disabled={
+                          (!prompt.trim() && attachments.length === 0) ||
+                          uploadingCount > 0 ||
+                          isRecording ||
+                          isTranscribing
+                        }
                         aria-label="Send message"
                         title="Send message"
                       >

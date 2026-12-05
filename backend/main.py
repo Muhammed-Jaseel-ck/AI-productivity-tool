@@ -192,6 +192,23 @@ class FileExtractResponse(BaseModel):
     truncated: bool = False
 
 
+SpeechLanguageChoice = Literal["auto", "ml", "en"]
+
+
+class TranscribeRequest(BaseModel):
+    audio_base64: str = Field(..., min_length=1, max_length=36_000_000)
+    mime_type: str = Field(default="audio/webm", max_length=120)
+    language: SpeechLanguageChoice = "auto"
+    api_key: str | None = Field(default=None, max_length=300)
+
+
+class TranscribeResponse(BaseModel):
+    text: str
+    language: SpeechLanguageChoice
+    provider: Literal["groq", "gemini"]
+    model: str
+
+
 class GenerateRequest(BaseModel):
     prompt: str | None = Field(default=None, max_length=20000)
     messages: list[ChatMessage] | None = Field(default=None, max_length=60)
@@ -1350,6 +1367,171 @@ def extract_uploaded_file(payload: FileExtractRequest) -> FileExtractResponse:
         page_count=page_count,
         size_bytes=size_bytes,
         truncated=truncated,
+    )
+
+
+MAX_AUDIO_BYTES = 25 * 1024 * 1024
+_AUDIO_EXT_MAP = {
+    "audio/webm": ".webm",
+    "video/webm": ".webm",
+    "audio/mp4": ".mp4",
+    "audio/m4a": ".mp4",
+    "audio/x-m4a": ".mp4",
+    "audio/ogg": ".ogg",
+    "audio/wav": ".wav",
+    "audio/x-wav": ".wav",
+    "audio/mpeg": ".mp3",
+    "audio/mp3": ".mp3",
+    "audio/flac": ".flac",
+}
+
+
+def _transcribe_groq(
+    raw_bytes: bytes,
+    clean_mime: str,
+    filename: str,
+    language: SpeechLanguageChoice,
+    api_key: str,
+) -> TranscribeResponse:
+    from groq import APIConnectionError, APIError, APIStatusError, APITimeoutError
+
+    client = _get_groq_client(api_key)
+    models = (
+        ["whisper-large-v3-turbo", "whisper-large-v3"]
+        if language == "en"
+        else ["whisper-large-v3", "whisper-large-v3-turbo"]
+    )
+    prompt_hints = {
+        "ml": "Transcribe accurately in Malayalam (മലയാളം).",
+        "en": "Transcribe accurately in English.",
+        "auto": "Transcribe accurately in Malayalam (മലയാളം) or English as spoken.",
+    }
+    last_error = ""
+
+    for model in models:
+        try:
+            kwargs: dict[str, object] = {
+                "file": (filename, raw_bytes, clean_mime),
+                "model": model,
+                "prompt": prompt_hints[language],
+                "response_format": "json",
+            }
+            if language != "auto":
+                kwargs["language"] = language
+            resp = client.audio.transcriptions.create(**kwargs)
+            text = (getattr(resp, "text", None) or "").strip()
+            return TranscribeResponse(
+                text=text,
+                language=language,
+                provider="groq",
+                model=model,
+            )
+        except APIStatusError as exc:
+            last_error = str(exc)
+            status = _normalize_status_code(getattr(exc, "status_code", None))
+            if status in {401, 403}:
+                raise HTTPException(status_code=status, detail="Invalid or unauthorized GROQ_API_KEY.")
+            if status in GROQ_RETRYABLE:
+                continue
+            raise HTTPException(status_code=status, detail=last_error)
+        except APITimeoutError as exc:
+            last_error = f"Speech recognition timed out: {exc}"
+        except (APIConnectionError, APIError) as exc:
+            raise HTTPException(status_code=503, detail=f"Could not reach Groq Whisper: {exc}")
+        except Exception as exc:
+            last_error = str(exc)
+
+    raise HTTPException(status_code=503, detail=last_error or "Speech transcription failed.")
+
+
+def _transcribe_gemini(
+    raw_bytes: bytes,
+    clean_mime: str,
+    language: SpeechLanguageChoice,
+    api_key: str,
+) -> TranscribeResponse:
+    from google.genai import errors as genai_errors, types
+
+    client = _get_gemini_client(api_key)
+    lang_prompts = {
+        "ml": "Transcribe this audio verbatim in Malayalam (മലയാളം script). Return only the transcript text.",
+        "en": "Transcribe this audio verbatim in English. Return only the transcript text.",
+        "auto": "Transcribe this audio verbatim in the exact spoken language (Malayalam in മലയാളം script or English). Return only the transcript text.",
+    }
+    last_error = ""
+
+    for model in GEMINI_MODELS[:2]:
+        try:
+            resp = client.models.generate_content(
+                model=model,
+                contents=[
+                    types.Content(
+                        role="user",
+                        parts=[
+                            types.Part.from_text(text=lang_prompts[language]),
+                            types.Part.from_bytes(data=raw_bytes, mime_type=clean_mime),
+                        ],
+                    )
+                ],
+            )
+            text = (getattr(resp, "text", None) or "").strip()
+            return TranscribeResponse(
+                text=text,
+                language=language,
+                provider="gemini",
+                model=model,
+            )
+        except genai_errors.APIError as exc:
+            last_error = getattr(exc, "message", None) or str(exc)
+            code = _normalize_status_code(getattr(exc, "code", None))
+            if code in {401, 403}:
+                raise HTTPException(status_code=401, detail="Invalid or unauthorized GEMINI_API_KEY.")
+            if code in GEMINI_RETRYABLE:
+                continue
+            raise HTTPException(status_code=code, detail=last_error)
+        except Exception as exc:
+            last_error = str(exc)
+
+    raise HTTPException(status_code=503, detail=last_error or "Gemini speech transcription failed.")
+
+
+@app.post("/api/transcribe", response_model=TranscribeResponse)
+def transcribe_audio(payload: TranscribeRequest) -> TranscribeResponse:
+    """Transcribe spoken Malayalam or English audio using Groq Whisper (with Gemini fallback)."""
+    raw_b64 = payload.audio_base64.strip()
+    if raw_b64.startswith("data:") and "," in raw_b64:
+        raw_b64 = raw_b64.split(",", 1)[1]
+    try:
+        raw_bytes = base64.b64decode(raw_b64, validate=True)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid base64 audio payload.")
+
+    if len(raw_bytes) == 0:
+        raise HTTPException(status_code=400, detail="Recorded audio is empty.")
+    if len(raw_bytes) > MAX_AUDIO_BYTES:
+        raise HTTPException(status_code=413, detail="Audio recording exceeds 25 MB limit.")
+
+    clean_mime = payload.mime_type.split(";", 1)[0].strip().lower() or "audio/webm"
+    ext = _AUDIO_EXT_MAP.get(clean_mime, ".webm")
+    filename = f"speech{ext}"
+
+    groq_key = payload.api_key or _groq_key()
+    gemini_key = _gemini_key()
+
+    if groq_key:
+        try:
+            return _transcribe_groq(raw_bytes, clean_mime, filename, payload.language, groq_key)
+        except HTTPException as exc:
+            if gemini_key and not payload.api_key:
+                return _transcribe_gemini(raw_bytes, clean_mime, payload.language, gemini_key)
+            raise exc
+
+    if gemini_key:
+        return _transcribe_gemini(raw_bytes, clean_mime, payload.language, gemini_key)
+
+    raise HTTPException(
+        status_code=503,
+        detail="No speech-to-text API key configured. Add GROQ_API_KEY or GEMINI_API_KEY in backend/.env.",
     )
 
 
