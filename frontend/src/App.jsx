@@ -14,11 +14,13 @@ import {
   Copy,
   Cpu,
   Download,
+  FileText,
   Image as ImageIcon,
   KeyRound,
   Loader2,
   Maximize2,
   PanelLeft,
+  Paperclip,
   RotateCcw,
   Sparkles,
   Square,
@@ -36,11 +38,15 @@ const USE_LOCAL_BACKEND_ORIGIN =
 const API_BASE_URL = USE_LOCAL_BACKEND_ORIGIN ? 'http://127.0.0.1:8000' : ''
 const STREAM_ENDPOINT = `${API_BASE_URL}/api/generate/stream`
 const IMAGE_ENDPOINT = `${API_BASE_URL}/api/image`
+const EXTRACT_ENDPOINT = `${API_BASE_URL}/api/files/extract`
 const HEALTH_ENDPOINT = `${API_BASE_URL}/api/health`
 const STORAGE_KEY = 'ai_hub_chats_v1'
 const KEYS_STORAGE_KEY = 'ai_hub_custom_keys_v1'
 const MAX_SAVED_CHATS = 30
 const MAX_CONTEXT_TURNS = 30
+const MAX_ATTACHMENTS = 4
+const ACCEPTED_FILE_TYPES =
+  'image/*,.pdf,.txt,.md,.markdown,.csv,.json,.py,.js,.jsx,.ts,.tsx,.html,.css,.scss,.sql,.xml,.yaml,.yml,.toml,.ini,.env,.log,.sh,.bat,.java,.c,.cpp,.h,.go,.rs,.php,.rb'
 
 const ASPECT_RATIOS = [
   { id: '1:1', label: '1:1' },
@@ -226,6 +232,7 @@ function createChatMessage({
   imagePrompt,
   aspectRatio,
   isImage,
+  attachments,
 }) {
   return {
     id: makeId(role === 'user' ? 'u' : 'a'),
@@ -237,6 +244,7 @@ function createChatMessage({
     ...(imagePrompt ? { imagePrompt } : {}),
     ...(aspectRatio ? { aspectRatio } : {}),
     ...(isImage ? { isImage: true } : {}),
+    ...(attachments?.length ? { attachments } : {}),
     timestamp: formatTime(),
   }
 }
@@ -263,10 +271,83 @@ function createChatEntry({
   }
 }
 
+function toApiAttachments(attachments) {
+  if (!Array.isArray(attachments) || attachments.length === 0) return []
+  return attachments
+    .filter((att) => att && (att.data_url || att.text_content !== undefined))
+    .map((att) => ({
+      name: att.name,
+      mime_type: att.mime_type || 'application/octet-stream',
+      kind: att.kind === 'image' ? 'image' : 'text',
+      ...(att.kind === 'image' ? { data_url: att.data_url } : { text_content: att.text_content }),
+    }))
+}
+
 function toApiMessages(messages) {
   return messages
-    .filter((m) => typeof m.content === 'string' && m.content.trim())
-    .map((m) => ({ role: m.role, content: m.content }))
+    .filter((m) => (typeof m.content === 'string' && m.content.trim()) || m.attachments?.length)
+    .map((m) => ({
+      role: m.role,
+      content: m.content || '',
+      ...(m.attachments?.length ? { attachments: toApiAttachments(m.attachments) } : {}),
+    }))
+}
+
+function formatFileSize(bytes) {
+  if (!bytes || bytes < 1024) return `${bytes || 0} B`
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+function arrayBufferToBase64(buffer) {
+  const bytes = new Uint8Array(buffer)
+  let binary = ''
+  const chunkSize = 0x8000
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize))
+  }
+  return btoa(binary)
+}
+
+function prepareImageDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onerror = () => reject(new Error(`Could not read ${file.name}`))
+    reader.onload = () => {
+      const originalUrl = String(reader.result || '')
+      const img = new Image()
+      img.onerror = () => reject(new Error(`Invalid image file: ${file.name}`))
+      img.onload = () => {
+        const maxSide = 1600
+        let { width, height } = img
+        if (width <= maxSide && height <= maxSide && file.size <= 1_400_000) {
+          resolve({
+            data_url: originalUrl,
+            mime_type: file.type || 'image/png',
+          })
+          return
+        }
+        const scale = Math.min(1, maxSide / Math.max(width, height))
+        const targetW = Math.max(32, Math.round(width * scale))
+        const targetH = Math.max(32, Math.round(height * scale))
+        const canvas = document.createElement('canvas')
+        canvas.width = targetW
+        canvas.height = targetH
+        const ctx = canvas.getContext('2d')
+        if (!ctx) {
+          resolve({ data_url: originalUrl, mime_type: file.type || 'image/png' })
+          return
+        }
+        ctx.drawImage(img, 0, 0, targetW, targetH)
+        resolve({
+          data_url: canvas.toDataURL('image/jpeg', 0.86),
+          mime_type: 'image/jpeg',
+        })
+      }
+      img.src = originalUrl
+    }
+    reader.readAsDataURL(file)
+  })
 }
 
 function loadSavedChats() {
@@ -288,7 +369,7 @@ function saveChats(chats) {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(limited))
     return
   } catch {
-    // Strip oldest generated image data URLs cleanly if storage quota fills up
+    // Strip oldest generated image or large attachment payloads cleanly if storage quota fills up
     const trimmed = limited.map((c) => ({
       ...c,
       messages: c.messages.map((m) => ({ ...m })),
@@ -303,6 +384,17 @@ function saveChats(chats) {
               ? `*(Image generated for "${msg.imagePrompt}")*`
               : '*(Generated image)*'
           }
+          changed = true
+        }
+        if (msg.attachments?.length) {
+          msg.attachments = msg.attachments.map((att) => ({
+            id: att.id,
+            name: att.name,
+            mime_type: att.mime_type,
+            kind: att.kind,
+            sizeBytes: att.sizeBytes,
+            page_count: att.page_count,
+          }))
           changed = true
         }
       }
@@ -675,10 +767,38 @@ function MessageRow({
   }
 
   if (message.role === 'user') {
+    const atts = message.attachments || []
     return (
       <div className="msg-row msg-row-user">
         <div className="user-bubble">
-          <div className="user-bubble-text">{message.content}</div>
+          {atts.length > 0 && (
+            <div className="msg-attachment-list">
+              {atts.map((att, idx) =>
+                att.kind === 'image' && att.data_url ? (
+                  <button
+                    key={att.id || `${att.name}-${idx}`}
+                    type="button"
+                    className="msg-attachment-img-btn"
+                    onClick={() => onPreviewImage?.({ url: att.data_url, prompt: att.name })}
+                    title={`Preview ${att.name}`}
+                  >
+                    <img src={att.data_url} alt={att.name} className="msg-attachment-img" />
+                  </button>
+                ) : (
+                  <div key={att.id || `${att.name}-${idx}`} className="msg-attachment-file">
+                    <FileText size={13} />
+                    <span className="msg-attachment-name">{att.name}</span>
+                    {att.page_count ? (
+                      <span className="msg-attachment-meta">{att.page_count}p</span>
+                    ) : att.sizeBytes ? (
+                      <span className="msg-attachment-meta">{formatFileSize(att.sizeBytes)}</span>
+                    ) : null}
+                  </div>
+                )
+              )}
+            </div>
+          )}
+          {message.content && <div className="user-bubble-text">{message.content}</div>}
         </div>
       </div>
     )
@@ -827,10 +947,14 @@ export default function App() {
   const [imageModel, setImageModel] = useState('flux')
   const [imageAspectRatio, setImageAspectRatio] = useState('1:1')
   const [previewImage, setPreviewImage] = useState(null)
+  const [attachments, setAttachments] = useState([])
+  const [uploadingCount, setUploadingCount] = useState(0)
+  const [isDragging, setIsDragging] = useState(false)
 
   const abortRef = useRef(null)
   const threadRef = useRef(null)
   const textareaRef = useRef(null)
+  const fileInputRef = useRef(null)
   const autoScrollRef = useRef(true)
   const userPickedProviderRef = useRef(false)
 
@@ -1034,6 +1158,7 @@ export default function App() {
     setActiveChatId(null)
     setError('')
     setPrompt('')
+    setAttachments([])
     setShowScrollBtn(false)
     setSidebarOpen(false)
     setTimeout(() => textareaRef.current?.focus(), 0)
@@ -1375,15 +1500,149 @@ export default function App() {
     }
   }
 
+  const processSelectedFiles = async (fileList) => {
+    const incoming = Array.from(fileList || [])
+    if (incoming.length === 0) return
+
+    const remainingSlots = Math.max(0, MAX_ATTACHMENTS - attachments.length)
+    if (remainingSlots === 0) {
+      setError(`You can attach up to ${MAX_ATTACHMENTS} files per message.`)
+      return
+    }
+
+    if (selectedMode === 'image') {
+      setSelectedMode('general')
+    }
+
+    const batch = incoming.slice(0, remainingSlots)
+    setError('')
+    setUploadingCount((c) => c + batch.length)
+
+    const processed = []
+    for (const file of batch) {
+      try {
+        if (file.size > 10 * 1024 * 1024) {
+          throw new Error(`${file.name} exceeds the 10 MB upload limit.`)
+        }
+        const isImageFile =
+          file.type.startsWith('image/') ||
+          /\.(png|jpe?g|webp|gif|bmp)$/i.test(file.name)
+
+        if (isImageFile) {
+          const { data_url, mime_type } = await prepareImageDataUrl(file)
+          processed.push({
+            id: makeId('att'),
+            name: file.name || 'image.png',
+            mime_type,
+            kind: 'image',
+            data_url,
+            sizeBytes: file.size,
+          })
+          continue
+        }
+
+        const isPdf =
+          file.type === 'application/pdf' || /\.pdf$/i.test(file.name)
+
+        if (!isPdf && file.size <= 900_000) {
+          const rawText = await file.text()
+          if (!rawText.includes('\u0000')) {
+            const trimmedText = rawText.trim()
+            if (!trimmedText) {
+              throw new Error(`${file.name} contains no readable text.`)
+            }
+            const capped =
+              trimmedText.length > 80_000
+                ? `${trimmedText.slice(0, 80_000)}\n\n[Truncated due to length]`
+                : trimmedText
+            processed.push({
+              id: makeId('att'),
+              name: file.name,
+              mime_type: file.type || 'text/plain',
+              kind: 'text',
+              text_content: capped,
+              sizeBytes: file.size,
+            })
+            continue
+          }
+        }
+
+        const buffer = await file.arrayBuffer()
+        const res = await fetch(EXTRACT_ENDPOINT, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            filename: file.name,
+            mime_type: file.type || 'application/octet-stream',
+            data_base64: arrayBufferToBase64(buffer),
+          }),
+        })
+        const body = await res.json().catch(() => ({}))
+        if (!res.ok) {
+          throw new Error(body?.detail || `Could not read ${file.name}.`)
+        }
+        processed.push({
+          id: makeId('att'),
+          name: body.name || file.name,
+          mime_type: body.mime_type || file.type || 'text/plain',
+          kind: 'text',
+          text_content: body.text_content,
+          page_count: body.page_count,
+          sizeBytes: file.size,
+        })
+      } catch (err) {
+        setError(err.message || `Failed to attach ${file.name}.`)
+      }
+    }
+
+    if (processed.length > 0) {
+      setAttachments((prev) => [...prev, ...processed].slice(0, MAX_ATTACHMENTS))
+    }
+    setUploadingCount((c) => Math.max(0, c - batch.length))
+  }
+
+  const handleFileInputChange = (e) => {
+    if (e.target.files?.length) {
+      processSelectedFiles(e.target.files)
+    }
+    e.target.value = ''
+  }
+
+  const handlePaste = (e) => {
+    const items = Array.from(e.clipboardData?.items || [])
+    const pastedFiles = items
+      .filter((item) => item.kind === 'file')
+      .map((item) => item.getAsFile())
+      .filter(Boolean)
+    if (pastedFiles.length > 0) {
+      e.preventDefault()
+      processSelectedFiles(pastedFiles)
+    }
+  }
+
+  const removeAttachment = (attId) => {
+    setAttachments((prev) => prev.filter((a) => a.id !== attId))
+  }
+
   const sendMessage = async (overrideText) => {
     const textToSend = (overrideText ?? prompt).trim()
-    if (!textToSend || isStreaming) return
+    const currentAttachments = overrideText ? [] : attachments
+    if ((!textToSend && currentAttachments.length === 0) || isStreaming || uploadingCount > 0) {
+      return
+    }
 
-    if (!overrideText) setPrompt('')
+    if (!overrideText) {
+      setPrompt('')
+      setAttachments([])
+    }
     setError('')
 
-    const isImageReq = selectedMode === 'image'
-    const userMsg = createChatMessage({ role: 'user', content: textToSend })
+    const isImageReq = selectedMode === 'image' && currentAttachments.length === 0
+    const userMsg = createChatMessage({
+      role: 'user',
+      content: textToSend,
+      attachments: currentAttachments,
+    })
     const assistantMsg = createChatMessage(
       isImageReq
         ? {
@@ -1401,14 +1660,19 @@ export default function App() {
         }
     )
 
+    const apiUserTurn = {
+      role: 'user',
+      content: textToSend,
+      ...(currentAttachments.length ? { attachments: toApiAttachments(currentAttachments) } : {}),
+    }
+    const chatTitleSource =
+      textToSend || currentAttachments.map((a) => a.name).join(', ')
+
     let targetChatId = activeChatId
     let conversationForApi = []
 
     if (activeChat) {
-      conversationForApi = [
-        ...toApiMessages(activeChat.messages),
-        { role: 'user', content: textToSend },
-      ]
+      conversationForApi = [...toApiMessages(activeChat.messages), apiUserTurn]
       setChats((prev) =>
         prev.map((c) =>
           c.id === activeChatId
@@ -1425,7 +1689,7 @@ export default function App() {
       )
     } else {
       const newChat = createChatEntry({
-        title: buildChatTitle(textToSend),
+        title: buildChatTitle(chatTitleSource),
         mode: selectedMode,
         model: isImageReq ? imageModel : activeModel,
         provider: isImageReq ? imageProvider : selectedProvider,
@@ -1434,7 +1698,7 @@ export default function App() {
         messages: [userMsg, assistantMsg],
       })
       targetChatId = newChat.id
-      conversationForApi = [{ role: 'user', content: textToSend }]
+      conversationForApi = [apiUserTurn]
       setChats((prev) => [newChat, ...prev].slice(0, MAX_SAVED_CHATS))
       setActiveChatId(targetChatId)
     }
@@ -1834,7 +2098,33 @@ export default function App() {
         )}
 
         {/* Workspace Stage (Centered on Empty Chat, Docked During Conversation) */}
-        <div className={`workspace-stage ${isEmptyChat ? 'is-empty' : ''}`}>
+        <div
+          className={`workspace-stage ${isEmptyChat ? 'is-empty' : ''} ${isDragging ? 'is-dragging' : ''}`}
+          onDragOver={(e) => {
+            e.preventDefault()
+            if (!isDragging) setIsDragging(true)
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget)) {
+              setIsDragging(false)
+            }
+          }}
+          onDrop={(e) => {
+            e.preventDefault()
+            setIsDragging(false)
+            if (e.dataTransfer?.files?.length) {
+              processSelectedFiles(e.dataTransfer.files)
+            }
+          }}
+        >
+          {isDragging && (
+            <div className="drop-overlay" aria-hidden="true">
+              <div className="drop-overlay-card">
+                <Paperclip size={20} />
+                <span>Drop images, PDFs, or code files to attach</span>
+              </div>
+            </div>
+          )}
           <div
             className="chat-thread"
             ref={threadRef}
@@ -1902,6 +2192,64 @@ export default function App() {
               )}
 
               <form className="chat-composer" onSubmit={handleSubmit}>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  className="sr-only-input"
+                  multiple
+                  accept={ACCEPTED_FILE_TYPES}
+                  onChange={handleFileInputChange}
+                  aria-label="Upload files"
+                />
+
+                {(attachments.length > 0 || uploadingCount > 0) && (
+                  <div className="composer-attachments">
+                    {attachments.map((att) =>
+                      att.kind === 'image' ? (
+                        <div key={att.id} className="composer-att-image">
+                          <img
+                            src={att.data_url}
+                            alt={att.name}
+                            onClick={() =>
+                              setPreviewImage({ url: att.data_url, prompt: att.name })
+                            }
+                          />
+                          <button
+                            type="button"
+                            className="composer-att-remove"
+                            onClick={() => removeAttachment(att.id)}
+                            aria-label={`Remove ${att.name}`}
+                          >
+                            <X size={11} />
+                          </button>
+                        </div>
+                      ) : (
+                        <div key={att.id} className="composer-att-file">
+                          <FileText size={13} />
+                          <span className="composer-att-name">{att.name}</span>
+                          <span className="composer-att-meta">
+                            {att.page_count ? `${att.page_count}p` : formatFileSize(att.sizeBytes)}
+                          </span>
+                          <button
+                            type="button"
+                            className="composer-att-file-remove"
+                            onClick={() => removeAttachment(att.id)}
+                            aria-label={`Remove ${att.name}`}
+                          >
+                            <X size={12} />
+                          </button>
+                        </div>
+                      )
+                    )}
+                    {uploadingCount > 0 && (
+                      <div className="composer-att-file loading">
+                        <Loader2 size={13} className="spin" />
+                        <span>Reading file…</span>
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 <textarea
                   ref={textareaRef}
                   rows={1}
@@ -1909,6 +2257,7 @@ export default function App() {
                   value={prompt}
                   onChange={(e) => setPrompt(e.target.value)}
                   onKeyDown={handleKeyDown}
+                  onPaste={handlePaste}
                   placeholder={currentMode.placeholder}
                   aria-label="Message input"
                   disabled={isStreaming}
@@ -1917,6 +2266,16 @@ export default function App() {
 
                 <div className="composer-toolbar">
                   <div className="mode-pills" role="group" aria-label="Assistant mode">
+                    <button
+                      type="button"
+                      className="attach-btn"
+                      onClick={() => fileInputRef.current?.click()}
+                      disabled={isStreaming || attachments.length >= MAX_ATTACHMENTS}
+                      aria-label="Attach files"
+                      title="Attach images, PDF, code, CSV, or text files"
+                    >
+                      <Paperclip size={14} />
+                    </button>
                     {MODES.map((mode) => {
                       const Icon = mode.icon
                       const active = mode.id === selectedMode
@@ -1967,7 +2326,7 @@ export default function App() {
                       <button
                         type="submit"
                         className="composer-circle-btn send"
-                        disabled={!prompt.trim()}
+                        disabled={(!prompt.trim() && attachments.length === 0) || uploadingCount > 0}
                         aria-label="Send message"
                         title="Send message"
                       >

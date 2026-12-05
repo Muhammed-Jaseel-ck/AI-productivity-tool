@@ -772,6 +772,34 @@
   min-height: 0;
   display: flex;
   flex-direction: column;
+  position: relative;
+}
+
+.drop-overlay {
+  position: absolute;
+  inset: 12px;
+  z-index: 45;
+  border-radius: 18px;
+  border: 1.5px dashed rgba(255, 255, 255, 0.28);
+  background: rgba(11, 11, 14, 0.86);
+  backdrop-filter: blur(6px);
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+}
+
+.drop-overlay-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 20px;
+  border-radius: 14px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-medium);
+  color: var(--text-primary);
+  font-size: 13.5px;
+  font-weight: 500;
+  box-shadow: var(--highlight-top), 0 18px 44px rgba(0, 0, 0, 0.6);
 }
 
 .workspace-stage.is-empty {
@@ -897,6 +925,58 @@
   word-break: break-word;
   font-size: 14.5px;
   line-height: 1.55;
+}
+
+.msg-attachment-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.msg-attachment-list:last-child {
+  margin-bottom: 0;
+}
+
+.msg-attachment-img-btn {
+  padding: 0;
+  border: 1px solid var(--border-medium);
+  border-radius: 10px;
+  overflow: hidden;
+  background: #141418;
+  cursor: zoom-in;
+}
+
+.msg-attachment-img {
+  display: block;
+  max-width: 170px;
+  max-height: 140px;
+  object-fit: cover;
+}
+
+.msg-attachment-file {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  font-size: 12px;
+}
+
+.msg-attachment-name {
+  max-width: 180px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 500;
+}
+
+.msg-attachment-meta {
+  font-size: 10.5px;
+  color: var(--text-muted);
 }
 
 .msg-avatar {
@@ -1189,6 +1269,125 @@
     var(--highlight-top),
     0 0 0 3px rgba(255, 255, 255, 0.04),
     0 18px 42px rgba(0, 0, 0, 0.55);
+}
+
+.sr-only-input {
+  display: none;
+}
+
+.composer-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-bottom: 4px;
+}
+
+.composer-att-image {
+  position: relative;
+  width: 52px;
+  height: 52px;
+  border-radius: 10px;
+  border: 1px solid var(--border-medium);
+  overflow: visible;
+  background: #121216;
+}
+
+.composer-att-image img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: 9px;
+  cursor: zoom-in;
+}
+
+.composer-att-remove {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: #18181d;
+  color: var(--text-primary);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.composer-att-remove:hover {
+  background: #27272f;
+}
+
+.composer-att-file {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 9px;
+  border-radius: 9px;
+  border: 1px solid var(--border-medium);
+  background: rgba(255, 255, 255, 0.045);
+  color: var(--text-primary);
+  font-size: 12px;
+}
+
+.composer-att-file.loading {
+  color: var(--text-secondary);
+}
+
+.composer-att-name {
+  max-width: 150px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 500;
+}
+
+.composer-att-meta {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.composer-att-file-remove {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  padding: 2px;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  border-radius: 5px;
+}
+
+.composer-att-file-remove:hover {
+  color: var(--text-primary);
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.attach-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: rgba(255, 255, 255, 0.035);
+  color: var(--text-secondary);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  margin-right: 2px;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.attach-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: var(--border-medium);
+  color: var(--text-primary);
+}
+
+.attach-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .chat-textarea {

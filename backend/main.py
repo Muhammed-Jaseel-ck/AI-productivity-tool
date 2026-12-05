@@ -7,6 +7,7 @@ Providers:
 """
 
 import base64
+import io
 import json
 import mimetypes
 import os
@@ -21,7 +22,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, model_validator
 
 mimetypes.add_type("application/manifest+json", ".webmanifest")
 
@@ -142,17 +143,51 @@ app.add_middleware(
 ProviderChoice = Literal["auto", "groq", "gemini", "tokenrouter"]
 
 
+class ChatAttachment(BaseModel):
+    name: str = Field(..., min_length=1, max_length=255)
+    mime_type: str = Field(..., min_length=1, max_length=120)
+    kind: Literal["image", "text"] = "text"
+    text_content: str | None = Field(default=None, max_length=100000)
+    data_url: str | None = Field(default=None, max_length=8_000_000)
+
+    @model_validator(mode="after")
+    def validate_attachment(self) -> "ChatAttachment":
+        self.name = self.name.strip() or "file"
+        self.mime_type = self.mime_type.strip() or "application/octet-stream"
+        if self.kind == "image" and not (self.data_url and self.data_url.startswith("data:image/")):
+            raise ValueError("Image attachment requires a valid data URL.")
+        if self.kind == "text" and self.text_content is None:
+            raise ValueError("Text attachment requires extracted text_content.")
+        return self
+
+
 class ChatMessage(BaseModel):
     role: Literal["user", "assistant"]
-    content: str = Field(..., min_length=1, max_length=20000)
+    content: str = Field(default="", max_length=20000)
+    attachments: list[ChatAttachment] = Field(default_factory=list, max_length=5)
 
-    @field_validator("content")
-    @classmethod
-    def not_blank(cls, v: str) -> str:
-        cleaned = v.strip()
-        if not cleaned:
-            raise ValueError("Message content must not be empty.")
-        return cleaned
+    @model_validator(mode="after")
+    def ensure_content_or_attachment(self) -> "ChatMessage":
+        self.content = self.content.strip()
+        if not self.content and not self.attachments:
+            raise ValueError("Message content or at least one attachment must be provided.")
+        return self
+
+
+class FileExtractRequest(BaseModel):
+    filename: str = Field(..., min_length=1, max_length=255)
+    mime_type: str = Field(default="application/octet-stream", max_length=120)
+    data_base64: str = Field(..., min_length=1, max_length=16_000_000)
+
+
+class FileExtractResponse(BaseModel):
+    name: str
+    mime_type: str
+    kind: Literal["text"] = "text"
+    text_content: str
+    page_count: int | None = None
+    size_bytes: int
+    truncated: bool = False
 
 
 class GenerateRequest(BaseModel):
@@ -196,11 +231,11 @@ class GenerateRequest(BaseModel):
                     self.provider = "tokenrouter"
         return self
 
-    def resolved_messages(self) -> list[dict[str, str]]:
+    def resolved_messages(self) -> list[dict[str, object]]:
         """Return ordered user/assistant turns ending with any appended prompt."""
         turns = [m.model_dump() for m in self.messages] if self.messages else []
         if self.prompt:
-            turns.append({"role": "user", "content": self.prompt})
+            turns.append({"role": "user", "content": self.prompt, "attachments": []})
         return turns
 
 
@@ -486,6 +521,73 @@ def _candidate_models(default_models: list[str], model_override: str | None) -> 
     return [model_override, *(m for m in default_models if m != model_override)]
 
 
+def _has_image_attachments(messages: list[dict[str, object]]) -> bool:
+    for msg in messages:
+        for att in msg.get("attachments") or []:
+            if att.get("kind") == "image" and att.get("data_url"):
+                return True
+    return False
+
+
+def _format_turn_text(msg: dict[str, object]) -> str:
+    base_text = str(msg.get("content") or "").strip()
+    attachments = msg.get("attachments") or []
+    text_blocks = []
+    has_images = False
+    for att in attachments:
+        if att.get("kind") == "image":
+            has_images = True
+        elif att.get("kind") == "text":
+            att_name = str(att.get("name") or "file")
+            att_body = str(att.get("text_content") or "").strip()
+            if att_body:
+                text_blocks.append(f'<attached_file name="{att_name}">\n{att_body}\n</attached_file>')
+
+    parts = []
+    if base_text:
+        parts.append(base_text)
+    elif text_blocks:
+        parts.append("Please analyze the attached file(s).")
+    elif has_images:
+        parts.append("Please analyze the attached image(s).")
+    parts.extend(text_blocks)
+    return "\n\n".join(parts)
+
+
+def _decode_data_url(data_url: str) -> tuple[str, bytes]:
+    if "," not in data_url:
+        raise ValueError("Invalid image data URL.")
+    header, encoded = data_url.split(",", 1)
+    mime = "image/png"
+    if header.startswith("data:") and ";" in header:
+        mime = header[5:].split(";", 1)[0] or mime
+    return mime, base64.b64decode(encoded)
+
+
+def _to_openai_messages(
+    messages: list[dict[str, object]],
+    system_text: str,
+    *,
+    include_images: bool = True,
+) -> list[dict[str, object]]:
+    api_messages: list[dict[str, object]] = [{"role": "system", "content": system_text}]
+    for msg in messages:
+        text = _format_turn_text(msg)
+        image_atts = [
+            att
+            for att in (msg.get("attachments") or [])
+            if att.get("kind") == "image" and att.get("data_url")
+        ]
+        if include_images and image_atts and msg.get("role") == "user":
+            content_parts: list[dict[str, object]] = [{"type": "text", "text": text}]
+            for att in image_atts:
+                content_parts.append({"type": "image_url", "image_url": {"url": att["data_url"]}})
+            api_messages.append({"role": "user", "content": content_parts})
+        else:
+            api_messages.append({"role": str(msg.get("role", "user")), "content": text})
+    return api_messages
+
+
 # ---------------------------------------------------------------------------
 # Provider: Groq
 # ---------------------------------------------------------------------------
@@ -511,8 +613,11 @@ def _iter_groq_events(
 
     client = _get_groq_client(key)
     last_error = ""
-    api_messages = [{"role": "system", "content": _system_instruction(mode)}, *messages]
-    candidate_models = _candidate_models(GROQ_MODELS, model_override)
+    has_images = _has_image_attachments(messages)
+    api_messages = _to_openai_messages(messages, _system_instruction(mode), include_images=True)
+    # Only Qwen 3.8 on Groq accepts multimodal image_url content arrays
+    base_models = ["qwen/qwen3.8-27b"] if has_images else GROQ_MODELS
+    candidate_models = _candidate_models(base_models, None if has_images else model_override)
 
     for model in candidate_models:
         yielded = False
@@ -606,13 +711,19 @@ def _iter_gemini_events(
     config = types.GenerateContentConfig(
         system_instruction=_system_instruction(mode),
     )
-    contents = [
-        types.Content(
-            role="model" if msg["role"] == "assistant" else "user",
-            parts=[types.Part.from_text(text=msg["content"])],
+    contents = []
+    for msg in messages:
+        parts = [types.Part.from_text(text=_format_turn_text(msg))]
+        for att in msg.get("attachments") or []:
+            if att.get("kind") == "image" and att.get("data_url"):
+                mime, raw_bytes = _decode_data_url(str(att["data_url"]))
+                parts.append(types.Part.from_bytes(data=raw_bytes, mime_type=mime))
+        contents.append(
+            types.Content(
+                role="model" if msg["role"] == "assistant" else "user",
+                parts=parts,
+            )
         )
-        for msg in messages
-    ]
     last_error = ""
     candidate_models = _candidate_models(GEMINI_MODELS, model_override)
 
@@ -699,7 +810,7 @@ def _iter_tokenrouter_events(
         "Content-Type": "application/json",
         "Accept": "text/event-stream",
     }
-    api_messages = [{"role": "system", "content": _system_instruction(mode)}, *messages]
+    api_messages = _to_openai_messages(messages, _system_instruction(mode), include_images=True)
     candidate_models = _candidate_models(TOKENROUTER_MODELS, model_override)
     last_error = ""
 
@@ -980,6 +1091,89 @@ def generate_image(payload: ImageRequest) -> ImageResponse:
     if payload.provider == "gemini":
         return _generate_gemini_image(payload)
     return _generate_pollinations_image(payload)
+
+
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+MAX_EXTRACTED_CHARS = 80_000
+
+
+@app.post("/api/files/extract", response_model=FileExtractResponse)
+def extract_uploaded_file(payload: FileExtractRequest) -> FileExtractResponse:
+    """Extract clean readable text from uploaded PDF or plain-text/code files."""
+    raw_b64 = payload.data_base64.strip()
+    if raw_b64.startswith("data:") and "," in raw_b64:
+        raw_b64 = raw_b64.split(",", 1)[1]
+    try:
+        raw_bytes = base64.b64decode(raw_b64, validate=True)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid base64 file payload.")
+
+    size_bytes = len(raw_bytes)
+    if size_bytes == 0:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+    if size_bytes > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="File exceeds 10 MB limit.")
+
+    name = Path(payload.filename).name.strip() or "uploaded-file"
+    is_pdf = payload.mime_type.lower() == "application/pdf" or name.lower().endswith(".pdf")
+
+    if is_pdf:
+        try:
+            from pypdf import PdfReader
+
+            reader = PdfReader(io.BytesIO(raw_bytes))
+            page_count = len(reader.pages)
+            extracted_pages = []
+            for idx, page in enumerate(reader.pages, start=1):
+                txt = (page.extract_text() or "").strip()
+                if txt:
+                    extracted_pages.append(f"--- Page {idx} ---\n{txt}")
+            text_content = "\n\n".join(extracted_pages).strip()
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"Could not read PDF: {exc}")
+
+        if not text_content:
+            raise HTTPException(
+                status_code=422,
+                detail="No selectable text found in this PDF (scanned PDFs can be uploaded as screenshots).",
+            )
+        truncated = len(text_content) > MAX_EXTRACTED_CHARS
+        if truncated:
+            text_content = text_content[:MAX_EXTRACTED_CHARS] + "\n\n[Truncated due to length]"
+        return FileExtractResponse(
+            name=name,
+            mime_type="application/pdf",
+            text_content=text_content,
+            page_count=page_count,
+            size_bytes=size_bytes,
+            truncated=truncated,
+        )
+
+    if b"\x00" in raw_bytes[:4096]:
+        raise HTTPException(
+            status_code=415,
+            detail="Unsupported binary file. Upload images, PDFs, or text/code/CSV/JSON files.",
+        )
+
+    try:
+        text_content = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        text_content = raw_bytes.decode("latin-1", errors="replace")
+
+    text_content = text_content.strip()
+    if not text_content:
+        raise HTTPException(status_code=422, detail="Uploaded file contains no readable text.")
+
+    truncated = len(text_content) > MAX_EXTRACTED_CHARS
+    if truncated:
+        text_content = text_content[:MAX_EXTRACTED_CHARS] + "\n\n[Truncated due to length]"
+    return FileExtractResponse(
+        name=name,
+        mime_type=payload.mime_type or "text/plain",
+        text_content=text_content,
+        size_bytes=size_bytes,
+        truncated=truncated,
+    )
 
 
 # ---------------------------------------------------------------------------
