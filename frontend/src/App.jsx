@@ -14,8 +14,10 @@ import {
   Copy,
   Cpu,
   Download,
+  Image as ImageIcon,
   KeyRound,
   Loader2,
+  Maximize2,
   PanelLeft,
   RotateCcw,
   Sparkles,
@@ -33,11 +35,43 @@ const USE_LOCAL_BACKEND_ORIGIN =
   window.location.port === '5173'
 const API_BASE_URL = USE_LOCAL_BACKEND_ORIGIN ? 'http://127.0.0.1:8000' : ''
 const STREAM_ENDPOINT = `${API_BASE_URL}/api/generate/stream`
+const IMAGE_ENDPOINT = `${API_BASE_URL}/api/image`
 const HEALTH_ENDPOINT = `${API_BASE_URL}/api/health`
 const STORAGE_KEY = 'ai_hub_chats_v1'
 const KEYS_STORAGE_KEY = 'ai_hub_custom_keys_v1'
 const MAX_SAVED_CHATS = 30
 const MAX_CONTEXT_TURNS = 30
+
+const ASPECT_RATIOS = [
+  { id: '1:1', label: '1:1' },
+  { id: '16:9', label: '16:9' },
+  { id: '9:16', label: '9:16' },
+]
+
+const IMAGE_PROVIDERS = [
+  { id: 'pollinations', label: 'Pollinations · Free Image', shortLabel: 'Flux', models: ['flux', 'turbo'] },
+  {
+    id: 'gemini',
+    label: 'Google Gemini Image',
+    shortLabel: 'Gemini',
+    models: ['gemini-3.1-flash-lite-image', 'gemini-2.5-flash-image'],
+  },
+]
+
+const IMAGE_MODEL_DETAILS = {
+  flux: { name: 'Flux Image', tag: 'Free', desc: 'High-quality images · no API key needed' },
+  turbo: { name: 'Turbo Image', tag: 'Free', desc: 'Fast experimental image generation' },
+  'gemini-3.1-flash-lite-image': {
+    name: 'Gemini 3.1 Image',
+    tag: 'Billing',
+    desc: 'Google image generation (requires image quota)',
+  },
+  'gemini-2.5-flash-image': {
+    name: 'Gemini 2.5 Image',
+    tag: 'Billing',
+    desc: 'Google image generation (requires image quota)',
+  },
+}
 
 const PROVIDERS = [
   { id: 'groq', label: 'Groq', shortLabel: 'Groq', hint: 'Ultra-fast LPU inference' },
@@ -116,6 +150,19 @@ const MODES = [
       { title: 'Debounce hook', prompt: 'Explain how to debounce search inputs in React using a custom hook' },
     ],
   },
+  {
+    id: 'image',
+    label: 'Image',
+    headline: 'What would you like to create?',
+    subtitle: 'Generate custom images in seconds — free with Flux, no extra key needed',
+    placeholder: 'Describe the image you want to create…',
+    icon: ImageIcon,
+    starters: [
+      { title: 'Obsidian workspace', prompt: 'Minimal dark obsidian desk setup with soft rim lighting, clean product photography' },
+      { title: 'Neon cityscape', prompt: 'Rainy cyberpunk Tokyo street at night with glowing neon reflections, cinematic lighting' },
+      { title: 'Frosted 3D art', prompt: 'Floating frosted glass geometric sculpture on matte charcoal background, studio render' },
+    ],
+  },
 ]
 
 function normalizeProvider(raw, fallbackProvider) {
@@ -125,7 +172,15 @@ function normalizeProvider(raw, fallbackProvider) {
 }
 
 function getProviderMeta(providerId) {
-  return PROVIDERS.find((p) => p.id === providerId) || PROVIDERS[0]
+  return (
+    PROVIDERS.find((p) => p.id === providerId) ||
+    IMAGE_PROVIDERS.find((p) => p.id === providerId) ||
+    PROVIDERS[0]
+  )
+}
+
+function getImageModelMeta(modelId) {
+  return IMAGE_MODEL_DETAILS[modelId] || { name: modelId, tag: '', desc: '' }
 }
 
 function ProviderIcon({ providerId, size = 13 }) {
@@ -162,13 +217,26 @@ function getChatGroupLabel(timestamp) {
   return 'Earlier'
 }
 
-function createChatMessage({ role, content = '', model, provider }) {
+function createChatMessage({
+  role,
+  content = '',
+  model,
+  provider,
+  imageUrl,
+  imagePrompt,
+  aspectRatio,
+  isImage,
+}) {
   return {
     id: makeId(role === 'user' ? 'u' : 'a'),
     role,
     content,
     ...(model ? { model } : {}),
     ...(provider ? { provider } : {}),
+    ...(imageUrl ? { imageUrl } : {}),
+    ...(imagePrompt ? { imagePrompt } : {}),
+    ...(aspectRatio ? { aspectRatio } : {}),
+    ...(isImage ? { isImage: true } : {}),
     timestamp: formatTime(),
   }
 }
@@ -197,7 +265,7 @@ function createChatEntry({
 
 function toApiMessages(messages) {
   return messages
-    .filter((m) => m.content.trim())
+    .filter((m) => typeof m.content === 'string' && m.content.trim())
     .map((m) => ({ role: m.role, content: m.content }))
 }
 
@@ -215,10 +283,37 @@ function loadSavedChats() {
 }
 
 function saveChats(chats) {
+  const limited = chats.slice(0, MAX_SAVED_CHATS)
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(chats.slice(0, MAX_SAVED_CHATS)))
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(limited))
+    return
   } catch {
-    // Ignore storage quota errors cleanly
+    // Strip oldest generated image data URLs cleanly if storage quota fills up
+    const trimmed = limited.map((c) => ({
+      ...c,
+      messages: c.messages.map((m) => ({ ...m })),
+    }))
+    for (let i = trimmed.length - 1; i >= 0; i -= 1) {
+      let changed = false
+      for (const msg of trimmed[i].messages) {
+        if (msg.imageUrl) {
+          delete msg.imageUrl
+          if (!msg.content) {
+            msg.content = msg.imagePrompt
+              ? `*(Image generated for "${msg.imagePrompt}")*`
+              : '*(Generated image)*'
+          }
+          changed = true
+        }
+      }
+      if (!changed) continue
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(trimmed))
+        return
+      } catch {
+        // Keep trimming older entries
+      }
+    }
   }
 }
 
@@ -436,6 +531,113 @@ function ModelPicker({
   )
 }
 
+function ImageModelPicker({
+  imageProvider,
+  imageModel,
+  availableProviders,
+  customKeys,
+  isStreaming,
+  onSelect,
+}) {
+  const [open, setOpen] = useState(false)
+  const containerRef = useRef(null)
+  const activeMeta = getImageModelMeta(imageModel)
+  const isOpen = open && !isStreaming
+
+  useEffect(() => {
+    if (!isOpen) return undefined
+    const handleOutside = (e) => {
+      if (containerRef.current && !containerRef.current.contains(e.target)) {
+        setOpen(false)
+      }
+    }
+    const handleEscape = (e) => {
+      if (e.key === 'Escape') setOpen(false)
+    }
+    document.addEventListener('mousedown', handleOutside)
+    document.addEventListener('keydown', handleEscape)
+    return () => {
+      document.removeEventListener('mousedown', handleOutside)
+      document.removeEventListener('keydown', handleEscape)
+    }
+  }, [isOpen])
+
+  return (
+    <div className="model-picker" ref={containerRef}>
+      <button
+        type="button"
+        className={`model-picker-trigger ${isOpen ? 'open' : ''}`}
+        onClick={() => !isStreaming && setOpen((prev) => !prev)}
+        disabled={isStreaming}
+        aria-haspopup="listbox"
+        aria-expanded={isOpen}
+        aria-label="Choose image model"
+      >
+        <span className="model-picker-icon" data-provider={imageProvider}>
+          {imageProvider === 'gemini' ? <Sparkles size={13} /> : <ImageIcon size={13} />}
+        </span>
+        <span className="model-picker-label">{activeMeta.name}</span>
+        {isStreaming ? (
+          <span className="streaming-pill">
+            <span className="streaming-pill-dot" />
+            creating
+          </span>
+        ) : (
+          <ChevronDown size={13} className="model-picker-chevron" />
+        )}
+      </button>
+
+      {isOpen && (
+        <div className="model-picker-menu" role="listbox" aria-label="Available image models">
+          {IMAGE_PROVIDERS.map((provider, pIdx) => {
+            const needsKey =
+              provider.id === 'gemini' && !availableProviders.gemini && !customKeys.gemini
+            return (
+              <div key={provider.id} className={`model-group ${pIdx > 0 ? 'divided' : ''}`}>
+                <div className="model-group-header">
+                  <span className="model-group-title">
+                    {provider.id === 'gemini' ? <Sparkles size={11} /> : <ImageIcon size={11} />}
+                    <span>{provider.label}</span>
+                  </span>
+                  {needsKey && <span className="model-group-badge warn">Needs key</span>}
+                </div>
+                <div className="model-group-items">
+                  {provider.models.map((modelId) => {
+                    const meta = getImageModelMeta(modelId)
+                    const isSelected = imageProvider === provider.id && imageModel === modelId
+                    return (
+                      <button
+                        key={modelId}
+                        type="button"
+                        role="option"
+                        aria-selected={isSelected}
+                        className={`model-option ${isSelected ? 'selected' : ''}`}
+                        onClick={() => {
+                          onSelect(provider.id, modelId)
+                          setOpen(false)
+                        }}
+                      >
+                        <span className="model-option-main">
+                          <span className="model-option-name-row">
+                            <span className="model-option-name">{meta.name}</span>
+                            {meta.tag && <span className="model-option-tag">{meta.tag}</span>}
+                          </span>
+                          {meta.desc && <span className="model-option-desc">{meta.desc}</span>}
+                        </span>
+                        {isSelected && <Check size={14} className="model-option-check" />}
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+            )
+          })}
+        </div>
+      )}
+    </div>
+  )
+}
+
 function MessageRow({
   message,
   modeId,
@@ -443,9 +645,11 @@ function MessageRow({
   isLastAssistant,
   canRegenerate,
   onRegenerate,
+  onPreviewImage,
 }) {
   const [copied, setCopied] = useState(false)
-  const modeMeta = MODES.find((m) => m.id === modeId) || MODES[0]
+  const effectiveMode = message.imageUrl || message.isImage ? 'image' : modeId
+  const modeMeta = MODES.find((m) => m.id === effectiveMode) || MODES[0]
   const ModeIcon = modeMeta.icon
 
   const handleCopy = async () => {
@@ -459,6 +663,17 @@ function MessageRow({
     }
   }
 
+  const handleDownloadImage = () => {
+    if (!message.imageUrl) return
+    const ext = message.imageUrl.startsWith('data:image/png') ? 'png' : 'jpg'
+    const a = document.createElement('a')
+    a.href = message.imageUrl
+    a.download = `ai-hub-image-${Date.now()}.${ext}`
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+  }
+
   if (message.role === 'user') {
     return (
       <div className="msg-row msg-row-user">
@@ -470,14 +685,43 @@ function MessageRow({
   }
 
   const providerTag = getProviderMeta(message.provider).shortLabel
-  const modelLabel = message.model ? getModelMeta(message.model).name : ''
+  const modelLabel = message.model
+    ? message.imageUrl
+      ? getImageModelMeta(message.model).name
+      : getModelMeta(message.model).name
+    : ''
 
   return (
     <div className="msg-row msg-row-assistant">
-      <div className="msg-avatar msg-avatar-ai" data-mode={modeId} aria-hidden="true">
+      <div className="msg-avatar msg-avatar-ai" data-mode={effectiveMode} aria-hidden="true">
         <ModeIcon size={14} />
       </div>
       <div className="assistant-body">
+        {message.imageUrl ? (
+          <div className="generated-image-card">
+            <button
+              type="button"
+              className="generated-image-btn"
+              onClick={() =>
+                onPreviewImage?.({
+                  url: message.imageUrl,
+                  prompt: message.imagePrompt || '',
+                })
+              }
+              title="Open full preview"
+            >
+              <img
+                src={message.imageUrl}
+                alt={message.imagePrompt || 'AI generated image'}
+                className="generated-image-img"
+              />
+              <span className="generated-image-zoom" aria-hidden="true">
+                <Maximize2 size={13} />
+              </span>
+            </button>
+          </div>
+        ) : null}
+
         {message.content ? (
           <div className="markdown-content">
             <ReactMarkdown
@@ -497,23 +741,40 @@ function MessageRow({
             </ReactMarkdown>
             {isStreamingThis && <span className="cursor-blink" aria-hidden="true" />}
           </div>
-        ) : isStreamingThis ? (
-          <div className="loading-state">
-            <div className="loading-title">
-              <Loader2 size={15} className="spin" />
-              <span>{message.statusText || 'Thinking…'}</span>
+        ) : isStreamingThis && !message.imageUrl ? (
+          message.isImage ? (
+            <div className="image-loading-card" data-ratio={message.aspectRatio || '1:1'}>
+              <div className="loading-title">
+                <Loader2 size={16} className="spin" />
+                <span>{message.statusText || 'Creating your image…'}</span>
+              </div>
             </div>
-            <div className="skeleton-line" style={{ width: '72%' }} />
-            <div className="skeleton-line" style={{ width: '48%' }} />
-          </div>
+          ) : (
+            <div className="loading-state">
+              <div className="loading-title">
+                <Loader2 size={15} className="spin" />
+                <span>{message.statusText || 'Thinking…'}</span>
+              </div>
+              <div className="skeleton-line" style={{ width: '72%' }} />
+              <div className="skeleton-line" style={{ width: '48%' }} />
+            </div>
+          )
         ) : null}
 
-        {!isStreamingThis && message.content && (
+        {!isStreamingThis && (message.content || message.imageUrl) && (
           <div className={`msg-actions ${isLastAssistant ? 'always-visible' : ''}`}>
-            <button type="button" className="msg-action-btn" onClick={handleCopy}>
-              {copied ? <Check size={12.5} /> : <Copy size={12.5} />}
-              <span>{copied ? 'Copied' : 'Copy'}</span>
-            </button>
+            {message.imageUrl && (
+              <button type="button" className="msg-action-btn" onClick={handleDownloadImage}>
+                <Download size={12.5} />
+                <span>Download</span>
+              </button>
+            )}
+            {message.content && (
+              <button type="button" className="msg-action-btn" onClick={handleCopy}>
+                {copied ? <Check size={12.5} /> : <Copy size={12.5} />}
+                <span>{copied ? 'Copied' : 'Copy'}</span>
+              </button>
+            )}
             {isLastAssistant && canRegenerate && (
               <button type="button" className="msg-action-btn" onClick={onRegenerate}>
                 <RotateCcw size={12.5} />
@@ -523,6 +784,7 @@ function MessageRow({
             {modelLabel && (
               <span className="msg-model-meta">
                 {providerTag} · {modelLabel}
+                {message.aspectRatio ? ` · ${message.aspectRatio}` : ''}
               </span>
             )}
           </div>
@@ -561,6 +823,10 @@ export default function App() {
     typeof window !== 'undefined' && window.matchMedia('(display-mode: standalone)').matches
   )
   const [backendState, setBackendState] = useState('checking')
+  const [imageProvider, setImageProvider] = useState('pollinations')
+  const [imageModel, setImageModel] = useState('flux')
+  const [imageAspectRatio, setImageAspectRatio] = useState('1:1')
+  const [previewImage, setPreviewImage] = useState(null)
 
   const abortRef = useRef(null)
   const threadRef = useRef(null)
@@ -578,6 +844,7 @@ export default function App() {
   const activeMessages = activeChat?.messages || []
   const isEmptyChat = activeMessages.length === 0
   const lastMessageContent = activeMessages[activeMessages.length - 1]?.content
+  const lastMessageImageUrl = activeMessages[activeMessages.length - 1]?.imageUrl
   const currentMode = MODES.find((m) => m.id === selectedMode) || MODES[0]
   const CurrentModeIcon = currentMode.icon
 
@@ -695,6 +962,16 @@ export default function App() {
     }
   }, [])
 
+  // Close image preview lightbox on Escape
+  useEffect(() => {
+    if (!previewImage) return undefined
+    const onEsc = (e) => {
+      if (e.key === 'Escape') setPreviewImage(null)
+    }
+    document.addEventListener('keydown', onEsc)
+    return () => document.removeEventListener('keydown', onEsc)
+  }, [previewImage])
+
   // Auto-resize composer textarea cleanly
   useEffect(() => {
     const el = textareaRef.current
@@ -711,12 +988,12 @@ export default function App() {
     setShowScrollBtn(false)
   }, [])
 
-  // Scroll along with streamed tokens if user hasn't scrolled up
+  // Scroll along with streamed tokens or generated images if user hasn't scrolled up
   useEffect(() => {
     if (!isEmptyChat && autoScrollRef.current && threadRef.current) {
       threadRef.current.scrollTop = threadRef.current.scrollHeight
     }
-  }, [isEmptyChat, activeMessages.length, lastMessageContent])
+  }, [isEmptyChat, activeMessages.length, lastMessageContent, lastMessageImageUrl])
 
   const handleThreadScroll = () => {
     const el = threadRef.current
@@ -978,6 +1255,126 @@ export default function App() {
     }
   }
 
+  const generateImageForChat = async ({
+    chatId,
+    assistantMsgId,
+    imagePromptText,
+    aspectRatioToUse,
+    providerToUse,
+    modelToUse,
+  }) => {
+    const controller = new AbortController()
+    abortRef.current = controller
+    setStreamingChatId(chatId)
+    setError('')
+    autoScrollRef.current = true
+
+    const removeEmptyPlaceholder = () => {
+      setChats((prev) =>
+        prev.map((c) =>
+          c.id === chatId
+            ? {
+              ...c,
+              messages: c.messages.filter(
+                (m) => m.id !== assistantMsgId || Boolean(m.imageUrl) || Boolean(m.content)
+              ),
+            }
+            : c
+        )
+      )
+    }
+
+    const updateAssistantMessage = (patch) => {
+      setChats((prev) =>
+        prev.map((c) => {
+          if (c.id !== chatId) return c
+          return {
+            ...c,
+            mode: 'image',
+            updatedAt: Date.now(),
+            messages: c.messages.map((m) =>
+              m.id === assistantMsgId ? { ...m, ...patch } : m
+            ),
+          }
+        })
+      )
+    }
+
+    try {
+      const wakeStatuses = new Set([502, 503, 504])
+      const maxAttempts = USE_LOCAL_BACKEND_ORIGIN ? 1 : 3
+      let res = null
+
+      for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+        try {
+          res = await fetch(IMAGE_ENDPOINT, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              prompt: imagePromptText,
+              aspect_ratio: aspectRatioToUse,
+              provider: providerToUse,
+              model: modelToUse,
+              ...(providerToUse === 'gemini' && customKeys.gemini
+                ? { api_key: customKeys.gemini }
+                : {}),
+            }),
+            signal: controller.signal,
+          })
+
+          if (res.ok || !wakeStatuses.has(res.status) || attempt === maxAttempts) {
+            break
+          }
+        } catch (fetchErr) {
+          if (fetchErr.name === 'AbortError' || attempt === maxAttempts) {
+            throw fetchErr
+          }
+        }
+
+        updateAssistantMessage({
+          statusText: `Waking up image engine (${attempt}/${maxAttempts - 1})…`,
+        })
+        await waitWithAbort(3500, controller.signal)
+      }
+
+      if (!res.ok) {
+        const contentType = res.headers.get('content-type') || ''
+        const body = contentType.includes('application/json')
+          ? await res.json().catch(() => ({}))
+          : {}
+        const detail = Array.isArray(body?.detail)
+          ? body.detail.map((i) => i?.msg || JSON.stringify(i)).join('; ')
+          : body?.detail
+        throw new Error(detail || `Image generation failed: ${res.status}`)
+      }
+
+      const data = await res.json()
+      updateAssistantMessage({
+        imageUrl: data.image_data_url,
+        imagePrompt: imagePromptText,
+        aspectRatio: data.aspect_ratio,
+        provider: data.provider,
+        model: data.model,
+        content: data.caption || '',
+        statusText: '',
+        isImage: true,
+      })
+    } catch (err) {
+      removeEmptyPlaceholder()
+      if (err.name === 'AbortError') return
+      const msg =
+        err instanceof TypeError
+          ? USE_LOCAL_BACKEND_ORIGIN
+            ? 'Could not reach the backend server on port 8000.'
+            : 'Server is waking up or unreachable — tap Retry in a few seconds.'
+          : err.message || 'Failed to generate image.'
+      setError(msg)
+    } finally {
+      setStreamingChatId(null)
+      abortRef.current = null
+    }
+  }
+
   const sendMessage = async (overrideText) => {
     const textToSend = (overrideText ?? prompt).trim()
     if (!textToSend || isStreaming) return
@@ -985,12 +1382,24 @@ export default function App() {
     if (!overrideText) setPrompt('')
     setError('')
 
+    const isImageReq = selectedMode === 'image'
     const userMsg = createChatMessage({ role: 'user', content: textToSend })
-    const assistantMsg = createChatMessage({
-      role: 'assistant',
-      model: activeModel,
-      provider: selectedProvider,
-    })
+    const assistantMsg = createChatMessage(
+      isImageReq
+        ? {
+          role: 'assistant',
+          model: imageModel,
+          provider: imageProvider,
+          imagePrompt: textToSend,
+          aspectRatio: imageAspectRatio,
+          isImage: true,
+        }
+        : {
+          role: 'assistant',
+          model: activeModel,
+          provider: selectedProvider,
+        }
+    )
 
     let targetChatId = activeChatId
     let conversationForApi = []
@@ -1018,8 +1427,8 @@ export default function App() {
       const newChat = createChatEntry({
         title: buildChatTitle(textToSend),
         mode: selectedMode,
-        model: activeModel,
-        provider: selectedProvider,
+        model: isImageReq ? imageModel : activeModel,
+        provider: isImageReq ? imageProvider : selectedProvider,
         providerPreference: selectedProvider,
         modelPreference: activeModel,
         messages: [userMsg, assistantMsg],
@@ -1028,6 +1437,18 @@ export default function App() {
       conversationForApi = [{ role: 'user', content: textToSend }]
       setChats((prev) => [newChat, ...prev].slice(0, MAX_SAVED_CHATS))
       setActiveChatId(targetChatId)
+    }
+
+    if (isImageReq) {
+      await generateImageForChat({
+        chatId: targetChatId,
+        assistantMsgId: assistantMsg.id,
+        imagePromptText: textToSend,
+        aspectRatioToUse: imageAspectRatio,
+        providerToUse: imageProvider,
+        modelToUse: imageModel,
+      })
+      return
     }
 
     await streamConversation({
@@ -1045,9 +1466,42 @@ export default function App() {
     const msgs = activeChat.messages
     if (msgs.length === 0) return
 
-    const trimmed =
-      msgs[msgs.length - 1].role === 'assistant' ? msgs.slice(0, -1) : msgs
+    const lastMsg = msgs[msgs.length - 1]
+    const trimmed = lastMsg.role === 'assistant' ? msgs.slice(0, -1) : msgs
     if (trimmed.length === 0) return
+
+    const lastUserText = [...trimmed].reverse().find((m) => m.role === 'user')?.content || ''
+    const isImageRegen =
+      selectedMode === 'image' ||
+      Boolean(lastMsg.imageUrl) ||
+      Boolean(lastMsg.isImage)
+
+    if (isImageRegen && lastUserText) {
+      const assistantMsg = createChatMessage({
+        role: 'assistant',
+        model: imageModel,
+        provider: imageProvider,
+        imagePrompt: lastUserText,
+        aspectRatio: lastMsg.aspectRatio || imageAspectRatio,
+        isImage: true,
+      })
+      setChats((prev) =>
+        prev.map((c) =>
+          c.id === activeChat.id
+            ? { ...c, updatedAt: Date.now(), messages: [...trimmed, assistantMsg] }
+            : c
+        )
+      )
+      await generateImageForChat({
+        chatId: activeChat.id,
+        assistantMsgId: assistantMsg.id,
+        imagePromptText: lastUserText,
+        aspectRatioToUse: lastMsg.aspectRatio || imageAspectRatio,
+        providerToUse: imageProvider,
+        modelToUse: imageModel,
+      })
+      return
+    }
 
     const assistantMsg = createChatMessage({
       role: 'assistant',
@@ -1270,20 +1724,35 @@ export default function App() {
                 <span>Install</span>
               </button>
             )}
-            <ModelPicker
-              selectedProvider={selectedProvider}
-              activeModel={activeModel}
-              modelCatalog={modelCatalog}
-              availableProviders={availableProviders}
-              customKeys={customKeys}
-              isStreaming={isStreaming}
-              onSelect={handleSelectModel}
-            />
+            {selectedMode === 'image' ? (
+              <ImageModelPicker
+                imageProvider={imageProvider}
+                imageModel={imageModel}
+                availableProviders={availableProviders}
+                customKeys={customKeys}
+                isStreaming={isStreaming}
+                onSelect={(prov, mod) => {
+                  setImageProvider(prov)
+                  setImageModel(mod)
+                  setError('')
+                }}
+              />
+            ) : (
+              <ModelPicker
+                selectedProvider={selectedProvider}
+                activeModel={activeModel}
+                modelCatalog={modelCatalog}
+                availableProviders={availableProviders}
+                customKeys={customKeys}
+                isStreaming={isStreaming}
+                onSelect={handleSelectModel}
+              />
+            )}
           </div>
         </header>
 
         {/* Subtle Config / Connection Notices */}
-        {backendState === 'ready' && !activeProviderReady && (
+        {selectedMode !== 'image' && backendState === 'ready' && !activeProviderReady && (
           <div className="topbar-alert">
             <div className="alert-banner warning key-banner" role="status">
               <KeyRound size={15} className="alert-icon" />
@@ -1331,7 +1800,8 @@ export default function App() {
           </div>
         )}
 
-        {backendState === 'ready' &&
+        {selectedMode !== 'image' &&
+          backendState === 'ready' &&
           !availableProviders[selectedProvider] &&
           Boolean(customKeys[selectedProvider]) && (
             <div className="topbar-alert">
@@ -1350,7 +1820,7 @@ export default function App() {
             </div>
           )}
 
-        {backendState === 'warn' && (
+        {selectedMode !== 'image' && backendState === 'warn' && (
           <div className="topbar-alert">
             <div className="alert-banner warning" role="status">
               <AlertCircle size={16} className="alert-icon" />
@@ -1393,6 +1863,7 @@ export default function App() {
                       isLastAssistant={msg.id === lastAssistantId}
                       canRegenerate={!isStreaming}
                       onRegenerate={handleRegenerate}
+                      onPreviewImage={setPreviewImage}
                     />
                   ))}
                 </div>
@@ -1464,6 +1935,21 @@ export default function App() {
                         </button>
                       )
                     })}
+                    {selectedMode === 'image' && (
+                      <div className="aspect-pills" role="group" aria-label="Image aspect ratio">
+                        {ASPECT_RATIOS.map((ratio) => (
+                          <button
+                            key={ratio.id}
+                            type="button"
+                            className={`aspect-pill ${imageAspectRatio === ratio.id ? 'active' : ''}`}
+                            onClick={() => setImageAspectRatio(ratio.id)}
+                            disabled={isStreaming}
+                          >
+                            {ratio.label}
+                          </button>
+                        ))}
+                      </div>
+                    )}
                   </div>
 
                   <div className="chat-composer-actions">
@@ -1514,6 +2000,45 @@ export default function App() {
           )}
         </div>
       </main>
+
+      {previewImage && (
+        <div
+          className="lightbox-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Generated image preview"
+          onClick={() => setPreviewImage(null)}
+        >
+          <div className="lightbox-content" onClick={(e) => e.stopPropagation()}>
+            <div className="lightbox-bar">
+              <span className="lightbox-prompt">{previewImage.prompt || 'Generated image'}</span>
+              <div className="lightbox-actions">
+                <a
+                  href={previewImage.url}
+                  download={
+                    previewImage.url.startsWith('data:image/png')
+                      ? 'ai-hub-image.png'
+                      : 'ai-hub-image.jpg'
+                  }
+                  className="lightbox-btn"
+                >
+                  <Download size={14} />
+                  <span>Download</span>
+                </a>
+                <button
+                  type="button"
+                  className="lightbox-close"
+                  onClick={() => setPreviewImage(null)}
+                  aria-label="Close preview"
+                >
+                  <X size={16} />
+                </button>
+              </div>
+            </div>
+            <img src={previewImage.url} alt={previewImage.prompt} className="lightbox-img" />
+          </div>
+        </div>
+      )}
     </div>
   )
 }

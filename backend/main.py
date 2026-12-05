@@ -6,12 +6,15 @@ Providers:
   3. TokenRouter (DeepSeek models via OpenAI-compatible gateway)
 """
 
+import base64
 import json
 import mimetypes
 import os
+import random
 import threading
 from pathlib import Path
 from typing import Generator, Literal
+from urllib.parse import quote
 
 import httpx
 from dotenv import load_dotenv
@@ -65,6 +68,28 @@ SELECTABLE_MODELS = {
 GROQ_RETRYABLE = {404, 408, 429, 500, 502, 503, 504}
 GEMINI_RETRYABLE = {404, 408, 429, 500, 502, 503, 504}
 TOKENROUTER_RETRYABLE = {404, 408, 429, 500, 502, 503, 504}
+
+IMAGE_DIMENSIONS: dict[str, tuple[int, int]] = {
+    "1:1": (1024, 1024),
+    "16:9": (1024, 576),
+    "9:16": (576, 1024),
+}
+
+POLLINATIONS_IMAGE_MODELS = [
+    "flux",
+    "turbo",
+]
+
+GEMINI_IMAGE_MODELS = [
+    "gemini-3.1-flash-lite-image",
+    "gemini-2.5-flash-image",
+    "gemini-3.1-flash-image",
+]
+
+IMAGE_MODEL_CATALOG = {
+    "pollinations": POLLINATIONS_IMAGE_MODELS,
+    "gemini": GEMINI_IMAGE_MODELS,
+}
 
 DEVELOPER_IDENTITY = (
     "Identity note: You are the AI assistant powering AI Productivity Hub, "
@@ -186,6 +211,41 @@ class GenerateResponse(BaseModel):
     provider: Literal["groq", "gemini", "tokenrouter"]
 
 
+ImageProviderChoice = Literal["auto", "pollinations", "gemini"]
+AspectRatioChoice = Literal["1:1", "16:9", "9:16"]
+
+
+class ImageRequest(BaseModel):
+    prompt: str = Field(..., min_length=1, max_length=2000)
+    aspect_ratio: AspectRatioChoice = "1:1"
+    provider: ImageProviderChoice = "auto"
+    model: str | None = Field(default=None, max_length=120)
+    api_key: str | None = Field(default=None, max_length=300)
+    seed: int | None = None
+
+    @model_validator(mode="after")
+    def validate_image_request(self) -> "ImageRequest":
+        self.prompt = self.prompt.strip()
+        if not self.prompt:
+            raise ValueError("Image prompt must not be empty.")
+        cleaned_model = self.model.strip() if isinstance(self.model, str) else ""
+        self.model = cleaned_model or None
+        cleaned_key = self.api_key.strip() if isinstance(self.api_key, str) else ""
+        self.api_key = cleaned_key or None
+        if self.provider == "auto" and self.model and self.model.startswith("gemini-"):
+            self.provider = "gemini"
+        return self
+
+
+class ImageResponse(BaseModel):
+    image_data_url: str
+    mime_type: str
+    provider: Literal["pollinations", "gemini"]
+    model: str
+    aspect_ratio: AspectRatioChoice
+    caption: str | None = None
+
+
 # ---------------------------------------------------------------------------
 # Key & pooled client helpers
 # ---------------------------------------------------------------------------
@@ -214,6 +274,10 @@ def _tokenrouter_key() -> str | None:
     return _load_key("TOKENROUTER_API_KEY", "your_tokenrouter_key_here")
 
 
+def _pollinations_key() -> str | None:
+    return _load_key("POLLINATIONS_API_KEY", "your_pollinations_key_here")
+
+
 def _tokenrouter_base_url(key: str) -> str:
     if ENV_PATH.is_file():
         load_dotenv(dotenv_path=ENV_PATH, override=True)
@@ -236,6 +300,138 @@ def _get_tokenrouter_client() -> httpx.Client:
                 timeout=httpx.Timeout(connect=10.0, read=60.0, write=15.0, pool=10.0)
             )
         return _tokenrouter_client
+
+
+def _generate_pollinations_image(payload: ImageRequest) -> ImageResponse:
+    """Generate an image via Pollinations (free zero-key endpoint, or authenticated if key provided)."""
+    width, height = IMAGE_DIMENSIONS[payload.aspect_ratio]
+    seed = payload.seed if payload.seed is not None else random.randint(1, 2_147_483_647)
+    key = payload.api_key or _pollinations_key()
+    models = _candidate_models(POLLINATIONS_IMAGE_MODELS, payload.model)
+    client = _get_tokenrouter_client()
+    encoded_prompt = quote(payload.prompt, safe="")
+    last_error = ""
+    last_status = 502
+
+    for model in models:
+        base = (
+            f"https://gen.pollinations.ai/image/{encoded_prompt}"
+            if key
+            else f"https://image.pollinations.ai/prompt/{encoded_prompt}"
+        )
+        url = f"{base}?width={width}&height={height}&model={quote(model)}&nologo=true&seed={seed}"
+        headers = {"Authorization": f"Bearer {key}"} if key else {}
+        try:
+            resp = client.get(url, headers=headers, follow_redirects=True)
+            ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+            if resp.status_code == 200 and ctype.startswith("image/") and len(resp.content) > 256:
+                b64 = base64.b64encode(resp.content).decode("ascii")
+                return ImageResponse(
+                    image_data_url=f"data:{ctype};base64,{b64}",
+                    mime_type=ctype,
+                    provider="pollinations",
+                    model=model,
+                    aspect_ratio=payload.aspect_ratio,
+                )
+
+            raw_text = resp.text if hasattr(resp, "text") else ""
+            detail = _extract_error_detail(raw_text, f"HTTP {resp.status_code}")
+            if resp.status_code == 402 or "free_limit" in detail.lower():
+                raise HTTPException(
+                    status_code=429,
+                    detail="Free image limit reached (1 image every 45s). Wait a few seconds and try again.",
+                )
+            if resp.status_code in {401, 403}:
+                raise HTTPException(
+                    status_code=resp.status_code,
+                    detail="Invalid or unauthorized Pollinations API key.",
+                )
+            last_error = detail
+            last_status = _normalize_status_code(resp.status_code, default=502)
+            if resp.status_code in {404, 500, 502, 503, 504}:
+                continue
+            raise HTTPException(status_code=last_status, detail=last_error)
+        except HTTPException:
+            raise
+        except httpx.TimeoutException as exc:
+            last_error = f"Image generation timed out: {exc}"
+            last_status = 504
+        except httpx.HTTPError as exc:
+            last_error = f"Could not reach image service: {exc}"
+            last_status = 503
+
+    raise HTTPException(status_code=last_status, detail=last_error or "Image generation failed.")
+
+
+def _generate_gemini_image(payload: ImageRequest) -> ImageResponse:
+    """Generate an image using Gemini native image-capable models."""
+    from google.genai import errors as genai_errors, types
+
+    key = payload.api_key or _gemini_key()
+    if not key:
+        raise HTTPException(
+            status_code=503,
+            detail="GEMINI_API_KEY is not set. Add it in backend/.env or your browser key box.",
+        )
+
+    client = _get_gemini_client(key)
+    models = _candidate_models(GEMINI_IMAGE_MODELS, payload.model)
+    last_error = ""
+    last_status = 502
+
+    for model in models:
+        try:
+            resp = client.models.generate_content(
+                model=model,
+                contents=payload.prompt,
+                config=types.GenerateContentConfig(
+                    response_modalities=["TEXT", "IMAGE"],
+                    image_config=types.ImageConfig(aspect_ratio=payload.aspect_ratio),
+                ),
+            )
+            caption_parts: list[str] = []
+            for cand in getattr(resp, "candidates", None) or []:
+                content = getattr(cand, "content", None)
+                for part in getattr(content, "parts", None) or []:
+                    if getattr(part, "text", None):
+                        caption_parts.append(str(part.text).strip())
+                    inline = getattr(part, "inline_data", None)
+                    raw_data = getattr(inline, "data", None) if inline else None
+                    if raw_data:
+                        mime_type = getattr(inline, "mime_type", None) or "image/png"
+                        if isinstance(raw_data, (bytes, bytearray)):
+                            b64 = base64.b64encode(bytes(raw_data)).decode("ascii")
+                        else:
+                            b64 = str(raw_data)
+                        caption = "\n".join(c for c in caption_parts if c) or None
+                        return ImageResponse(
+                            image_data_url=f"data:{mime_type};base64,{b64}",
+                            mime_type=mime_type,
+                            provider="gemini",
+                            model=model,
+                            aspect_ratio=payload.aspect_ratio,
+                            caption=caption,
+                        )
+            last_error = "Gemini returned no image output."
+        except genai_errors.APIError as exc:
+            last_error = getattr(exc, "message", None) or str(exc)
+            code = _normalize_status_code(getattr(exc, "code", None))
+            low = last_error.lower()
+            if code in {401, 403} or "api key" in low or "api_key" in low:
+                raise HTTPException(status_code=401, detail="Invalid or unauthorized GEMINI_API_KEY.")
+            if code == 429:
+                last_error = "Gemini image quota is exhausted for this key (billing/image tier required)."
+                last_status = 429
+                continue
+            last_status = code
+            if code in GEMINI_RETRYABLE:
+                continue
+            raise HTTPException(status_code=code, detail=last_error)
+        except Exception as exc:
+            last_error = str(exc)
+            last_status = 502
+
+    raise HTTPException(status_code=last_status, detail=last_error or "Gemini image generation failed.")
 
 
 def _get_groq_client(key: str):
@@ -709,6 +905,7 @@ def health_check() -> dict[str, object]:
         "gemini_model": GEMINI_MODELS[0],
         "tokenrouter_model": TOKENROUTER_MODELS[0],
         "available_models": SELECTABLE_MODELS,
+        "image_models": IMAGE_MODEL_CATALOG,
         "developer": "Jaseel",
         "groq_configured": groq_ok,
         "gemini_configured": gemini_ok,
@@ -775,6 +972,14 @@ def generate_stream(payload: GenerateRequest) -> StreamingResponse:
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+@app.post("/api/image", response_model=ImageResponse)
+def generate_image(payload: ImageRequest) -> ImageResponse:
+    """Generate an image from a text prompt using Pollinations (free Flux) or Gemini Image."""
+    if payload.provider == "gemini":
+        return _generate_gemini_image(payload)
+    return _generate_pollinations_image(payload)
 
 
 # ---------------------------------------------------------------------------
