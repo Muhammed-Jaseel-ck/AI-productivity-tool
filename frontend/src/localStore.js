@@ -136,7 +136,17 @@ async function openDeviceDb() {
           filesStore.createIndex('byProfile', 'profileId', { unique: false })
         }
       }
-      req.onsuccess = () => resolve(req.result)
+      req.onsuccess = () => {
+        const db = req.result
+        db.onclose = () => {
+          dbPromise = null
+        }
+        db.onversionchange = () => {
+          db.close()
+          dbPromise = null
+        }
+        resolve(db)
+      }
       req.onerror = () => resolve(null)
       req.onblocked = () => resolve(null)
     } catch {
@@ -437,9 +447,13 @@ export async function saveWorkspaceState(profileId, workspace) {
         })),
       })),
     }))
-    const tx = db.transaction(STORE_WORKSPACES, 'readwrite')
-    tx.objectStore(STORE_WORKSPACES).put({ ...payload, chats: compactChats })
-    await idbTransactionDone(tx)
+    try {
+      const tx = db.transaction(STORE_WORKSPACES, 'readwrite')
+      tx.objectStore(STORE_WORKSPACES).put({ ...payload, chats: compactChats })
+      await idbTransactionDone(tx)
+    } catch {
+      writeFallbackJson(`workspace_${profileId}`, { ...payload, chats: compactChats })
+    }
   }
 }
 
@@ -481,9 +495,13 @@ export async function saveLocalFileRecord(profileId, record) {
   } catch {
     // Fallback without large binary buffer if device quota is tight
     const compactRecord = { ...cleanRecord, rawBuffer: undefined }
-    const tx = db.transaction(STORE_FILES, 'readwrite')
-    tx.objectStore(STORE_FILES).put(compactRecord)
-    await idbTransactionDone(tx)
+    try {
+      const tx = db.transaction(STORE_FILES, 'readwrite')
+      tx.objectStore(STORE_FILES).put(compactRecord)
+      await idbTransactionDone(tx)
+    } catch {
+      // Best-effort storage only
+    }
     return compactRecord
   }
 }
@@ -500,6 +518,51 @@ export async function deleteLocalFileRecord(profileId, fileId) {
   }
   const tx = db.transaction(STORE_FILES, 'readwrite')
   tx.objectStore(STORE_FILES).delete(`${profileId}::${fileId}`)
+  await idbTransactionDone(tx)
+}
+
+export async function deleteChatFiles(profileId, chatId) {
+  if (!chatId) return
+  const db = await openDeviceDb()
+  if (!db) {
+    const current = readFallbackJson(`files_${profileId}`, [])
+    writeFallbackJson(
+      `files_${profileId}`,
+      current.filter((f) => f.chatId !== chatId)
+    )
+    return
+  }
+  const tx = db.transaction(STORE_FILES, 'readwrite')
+  const store = tx.objectStore(STORE_FILES)
+  const rows = await idbRequest(store.index('byProfile').getAll(profileId))
+  for (const row of rows || []) {
+    if (row.chatId === chatId) {
+      store.delete(row.key)
+    }
+  }
+  await idbTransactionDone(tx)
+}
+
+export async function updateFileRecordsChatId(profileId, fileIds, chatId) {
+  if (!chatId || !Array.isArray(fileIds) || fileIds.length === 0) return
+  const db = await openDeviceDb()
+  if (!db) {
+    const idSet = new Set(fileIds)
+    const current = readFallbackJson(`files_${profileId}`, [])
+    writeFallbackJson(
+      `files_${profileId}`,
+      current.map((f) => (idSet.has(f.fileId) ? { ...f, chatId } : f))
+    )
+    return
+  }
+  const tx = db.transaction(STORE_FILES, 'readwrite')
+  const store = tx.objectStore(STORE_FILES)
+  for (const fileId of fileIds) {
+    const row = await idbRequest(store.get(`${profileId}::${fileId}`))
+    if (row) {
+      store.put({ ...row, chatId })
+    }
+  }
   await idbTransactionDone(tx)
 }
 

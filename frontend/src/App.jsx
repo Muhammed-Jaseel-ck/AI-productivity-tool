@@ -36,9 +36,12 @@ import {
   DEFAULT_PROFILE_ID,
   MAX_DEVICE_CHATS,
   clearLocalProfileData,
+  deleteChatFiles,
+  deleteLocalFileRecord,
   loadInitialDeviceState,
   saveLocalFileRecord,
   saveWorkspaceState,
+  updateFileRecordsChatId,
 } from './localStore'
 
 const USE_LOCAL_BACKEND_ORIGIN =
@@ -919,6 +922,7 @@ export default function App() {
   const discardRecordingRef = useRef(false)
   const recordTimerRef = useRef(null)
   const speechLangRef = useRef('auto')
+  const latestWorkspaceRef = useRef(null)
   const autoScrollRef = useRef(true)
   const userPickedProviderRef = useRef(false)
 
@@ -1007,21 +1011,23 @@ export default function App() {
   // Persist everything automatically onto the user's laptop or phone (IndexedDB)
   useEffect(() => {
     if (!storageReady) return undefined
+    const snapshot = {
+      chats,
+      activeChatId,
+      customKeys,
+      preferences: {
+        selectedMode,
+        selectedProvider,
+        selectedModels,
+        imageProvider,
+        imageModel,
+        imageAspectRatio,
+        speechLang,
+      },
+    }
+    latestWorkspaceRef.current = snapshot
     const timer = setTimeout(() => {
-      saveWorkspaceState(DEFAULT_PROFILE_ID, {
-        chats,
-        activeChatId,
-        customKeys,
-        preferences: {
-          selectedMode,
-          selectedProvider,
-          selectedModels,
-          imageProvider,
-          imageModel,
-          imageAspectRatio,
-          speechLang,
-        },
-      })
+      saveWorkspaceState(DEFAULT_PROFILE_ID, snapshot).catch(() => {})
     }, 160)
     return () => clearTimeout(timer)
   }, [
@@ -1037,6 +1043,23 @@ export default function App() {
     imageAspectRatio,
     speechLang,
   ])
+
+  useEffect(() => {
+    const flushWorkspace = () => {
+      if (latestWorkspaceRef.current) {
+        saveWorkspaceState(DEFAULT_PROFILE_ID, latestWorkspaceRef.current).catch(() => {})
+      }
+    }
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') flushWorkspace()
+    }
+    window.addEventListener('pagehide', flushWorkspace)
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      window.removeEventListener('pagehide', flushWorkspace)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [])
 
   // Track PWA installability & standalone mode
   useEffect(() => {
@@ -1264,7 +1287,11 @@ export default function App() {
         typeof window !== 'undefined' &&
         (window.SpeechRecognition || window.webkitSpeechRecognition)
       if (!SpeechRec) {
-        setError('Microphone recording is not supported in this browser.')
+        setError(
+          typeof window !== 'undefined' && !window.isSecureContext
+            ? 'Microphone recording requires HTTPS on mobile or non-localhost connections.'
+            : 'Microphone recording is not supported in this browser.'
+        )
         return
       }
       const recognition = new SpeechRec()
@@ -1380,9 +1407,19 @@ export default function App() {
     userPickedProviderRef.current = true
     setActiveChatId(chat.id)
     setSelectedMode(chat.mode || 'general')
-    setSelectedProvider(prov)
-    if (candidateModel && allowedModels.includes(candidateModel)) {
-      setSelectedModels((prev) => ({ ...prev, [prov]: candidateModel }))
+    if (chat.mode === 'image') {
+      const imgProv = IMAGE_PROVIDERS.find((p) => p.id === chat.provider)
+      if (imgProv) {
+        setImageProvider(imgProv.id)
+        if (chat.model && imgProv.models.includes(chat.model)) {
+          setImageModel(chat.model)
+        }
+      }
+    } else {
+      setSelectedProvider(prov)
+      if (candidateModel && allowedModels.includes(candidateModel)) {
+        setSelectedModels((prev) => ({ ...prev, [prov]: candidateModel }))
+      }
     }
     setError('')
     setShowScrollBtn(false)
@@ -1394,6 +1431,7 @@ export default function App() {
     e.stopPropagation()
     if (streamingChatId === chatId) stopStreaming()
     setChats((prev) => prev.filter((c) => c.id !== chatId))
+    deleteChatFiles(DEFAULT_PROFILE_ID, chatId).catch(() => {})
     if (activeChatId === chatId) {
       setActiveChatId(null)
       setError('')
@@ -1869,6 +1907,7 @@ export default function App() {
 
   const removeAttachment = (attId) => {
     setAttachments((prev) => prev.filter((a) => a.id !== attId))
+    deleteLocalFileRecord(DEFAULT_PROFILE_ID, attId).catch(() => {})
   }
 
   const sendMessage = async (overrideText) => {
@@ -1948,6 +1987,13 @@ export default function App() {
       conversationForApi = [apiUserTurn]
       setChats((prev) => [newChat, ...prev].slice(0, MAX_SAVED_CHATS))
       setActiveChatId(targetChatId)
+      if (currentAttachments.length > 0) {
+        updateFileRecordsChatId(
+          DEFAULT_PROFILE_ID,
+          currentAttachments.map((a) => a.id),
+          targetChatId
+        ).catch(() => {})
+      }
     }
 
     if (isImageReq) {
