@@ -14,6 +14,7 @@ import {
   Copy,
   Cpu,
   Download,
+  FileCode,
   FileText,
   Image as ImageIcon,
   KeyRound,
@@ -45,8 +46,36 @@ const KEYS_STORAGE_KEY = 'ai_hub_custom_keys_v1'
 const MAX_SAVED_CHATS = 30
 const MAX_CONTEXT_TURNS = 30
 const MAX_ATTACHMENTS = 4
-const ACCEPTED_FILE_TYPES =
-  'image/*,.pdf,.txt,.md,.markdown,.csv,.json,.py,.js,.jsx,.ts,.tsx,.html,.css,.scss,.sql,.xml,.yaml,.yml,.toml,.ini,.env,.log,.sh,.bat,.java,.c,.cpp,.h,.go,.rs,.php,.rb'
+const CODE_EXTENSION_RE =
+  /\.(c|cpp|cc|cxx|h|hpp|cs|fs|vb|py|pyw|ipynb|js|jsx|mjs|cjs|ts|tsx|mts|cts|vue|svelte|astro|html|htm|css|scss|sass|less|json|jsonc|json5|jsonl|xml|svg|yaml|yml|toml|ini|conf|cfg|env|sql|graphql|gql|prisma|proto|sh|bash|zsh|fish|ps1|psm1|bat|cmd|java|kt|kts|scala|groovy|gradle|go|rs|zig|nim|dart|swift|rb|php|pl|lua|r|jl|ex|exs|erl|hs|ml|clj|tf|tfvars|hcl|dockerfile|makefile|cmake|lock)$/i
+const CODE_BASENAMES = new Set([
+  'dockerfile',
+  'makefile',
+  'procfile',
+  'jenkinsfile',
+  'vagrantfile',
+  'cmakelists.txt',
+  'gemfile',
+  'rakefile',
+  '.gitignore',
+  '.dockerignore',
+  '.env',
+  '.editorconfig',
+])
+const SERVER_EXTRACT_RE = /\.(pdf|docx|xlsx|pptx|odt|ipynb|zip)$/i
+const RASTER_IMAGE_RE = /\.(png|jpe?g|webp|gif|bmp|avif|ico|tiff?)$/i
+
+function isCodeFileName(name = '') {
+  const lower = name.trim().toLowerCase()
+  return CODE_EXTENSION_RE.test(lower) || CODE_BASENAMES.has(lower)
+}
+
+function AttachmentFileIcon({ name }) {
+  if (isCodeFileName(name)) {
+    return <FileCode size={13} className="file-icon-code" />
+  }
+  return <FileText size={13} className="file-icon-doc" />
+}
 
 const ASPECT_RATIOS = [
   { id: '1:1', label: '1:1' },
@@ -319,11 +348,12 @@ function prepareImageDataUrl(file) {
       img.onerror = () => reject(new Error(`Invalid image file: ${file.name}`))
       img.onload = () => {
         const maxSide = 1600
-        let { width, height } = img
-        if (width <= maxSide && height <= maxSide && file.size <= 1_400_000) {
+        const { width, height } = img
+        const standardMime = ['image/png', 'image/jpeg', 'image/webp'].includes(file.type)
+        if (standardMime && width <= maxSide && height <= maxSide && file.size <= 1_400_000) {
           resolve({
             data_url: originalUrl,
-            mime_type: file.type || 'image/png',
+            mime_type: file.type,
           })
           return
         }
@@ -335,13 +365,14 @@ function prepareImageDataUrl(file) {
         canvas.height = targetH
         const ctx = canvas.getContext('2d')
         if (!ctx) {
-          resolve({ data_url: originalUrl, mime_type: file.type || 'image/png' })
+          resolve({ data_url: originalUrl, mime_type: standardMime ? file.type : 'image/png' })
           return
         }
         ctx.drawImage(img, 0, 0, targetW, targetH)
+        const preferPng = !standardMime && file.size <= 1_400_000
         resolve({
-          data_url: canvas.toDataURL('image/jpeg', 0.86),
-          mime_type: 'image/jpeg',
+          data_url: preferPng ? canvas.toDataURL('image/png') : canvas.toDataURL('image/jpeg', 0.86),
+          mime_type: preferPng ? 'image/png' : 'image/jpeg',
         })
       }
       img.src = originalUrl
@@ -786,7 +817,7 @@ function MessageRow({
                   </button>
                 ) : (
                   <div key={att.id || `${att.name}-${idx}`} className="msg-attachment-file">
-                    <FileText size={13} />
+                    <AttachmentFileIcon name={att.name} />
                     <span className="msg-attachment-name">{att.name}</span>
                     {att.page_count ? (
                       <span className="msg-attachment-meta">{att.page_count}p</span>
@@ -1524,11 +1555,14 @@ export default function App() {
         if (file.size > 50 * 1024 * 1024) {
           throw new Error(`${file.name} exceeds the 50 MB upload limit.`)
         }
-        const isImageFile =
-          file.type.startsWith('image/') ||
-          /\.(png|jpe?g|webp|gif|bmp)$/i.test(file.name)
+        const lowerName = (file.name || '').toLowerCase()
+        const isSvg = file.type === 'image/svg+xml' || lowerName.endsWith('.svg')
+        const isRasterImage =
+          !isSvg &&
+          ((file.type.startsWith('image/') && file.type !== 'image/svg+xml') ||
+            RASTER_IMAGE_RE.test(lowerName))
 
-        if (isImageFile) {
+        if (isRasterImage) {
           const { data_url, mime_type } = await prepareImageDataUrl(file)
           processed.push({
             id: makeId('att'),
@@ -1541,12 +1575,12 @@ export default function App() {
           continue
         }
 
-        const isPdf =
-          file.type === 'application/pdf' || /\.pdf$/i.test(file.name)
+        const needsServerExtract =
+          file.type === 'application/pdf' || SERVER_EXTRACT_RE.test(lowerName)
 
-        if (!isPdf && file.size <= 900_000) {
+        if (!needsServerExtract && file.size <= 900_000) {
           const rawText = await file.text()
-          if (!rawText.includes('\u0000')) {
+          if (!rawText.includes('\u0000') && !rawText.includes('\ufffd')) {
             const trimmedText = rawText.trim()
             if (!trimmedText) {
               throw new Error(`${file.name} contains no readable text.`)
@@ -2121,7 +2155,7 @@ export default function App() {
             <div className="drop-overlay" aria-hidden="true">
               <div className="drop-overlay-card">
                 <Paperclip size={20} />
-                <span>Drop images, PDFs, or code files to attach</span>
+                <span>Drop code, images, PDFs, Office docs, or ZIP files</span>
               </div>
             </div>
           )}
@@ -2197,7 +2231,6 @@ export default function App() {
                   type="file"
                   className="sr-only-input"
                   multiple
-                  accept={ACCEPTED_FILE_TYPES}
                   onChange={handleFileInputChange}
                   aria-label="Upload files"
                 />
@@ -2225,7 +2258,7 @@ export default function App() {
                         </div>
                       ) : (
                         <div key={att.id} className="composer-att-file">
-                          <FileText size={13} />
+                          <AttachmentFileIcon name={att.name} />
                           <span className="composer-att-name">{att.name}</span>
                           <span className="composer-att-meta">
                             {att.page_count ? `${att.page_count}p` : formatFileSize(att.sizeBytes)}
@@ -2272,7 +2305,7 @@ export default function App() {
                       onClick={() => fileInputRef.current?.click()}
                       disabled={isStreaming || attachments.length >= MAX_ATTACHMENTS}
                       aria-label="Attach files"
-                      title="Attach images, PDF, code, CSV, or text files"
+                      title="Attach any file (code, images, PDF, Word, Excel, ZIP, text)"
                     >
                       <Paperclip size={14} />
                     </button>

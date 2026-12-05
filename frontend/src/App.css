@@ -1336,6 +1336,16 @@
   color: var(--text-secondary);
 }
 
+.file-icon-code {
+  color: var(--accent-coding);
+  flex-shrink: 0;
+}
+
+.file-icon-doc {
+  color: var(--accent-link);
+  flex-shrink: 0;
+}
+
 .composer-att-name {
   max-width: 150px;
   white-space: nowrap;

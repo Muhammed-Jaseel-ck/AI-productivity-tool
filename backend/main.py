@@ -13,6 +13,8 @@ import mimetypes
 import os
 import random
 import threading
+import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
 from typing import Generator, Literal
 from urllib.parse import quote
@@ -1095,11 +1097,196 @@ def generate_image(payload: ImageRequest) -> ImageResponse:
 
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 MAX_EXTRACTED_CHARS = 80_000
+_ZIP_SKIP_DIRS = {"node_modules", ".git", ".venv", "venv", "__pycache__", "dist", "build", ".next"}
+
+
+def _finalize_extracted_text(text: str) -> tuple[str, bool]:
+    cleaned = text.strip()
+    if len(cleaned) > MAX_EXTRACTED_CHARS:
+        return cleaned[:MAX_EXTRACTED_CHARS] + "\n\n[Truncated due to length]", True
+    return cleaned, False
+
+
+def _decode_plain_text(raw_bytes: bytes) -> str | None:
+    if raw_bytes.startswith(b"\xef\xbb\xbf"):
+        return raw_bytes.decode("utf-8-sig", errors="replace").strip()
+    if raw_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw_bytes.decode("utf-16", errors="replace").strip()
+    if b"\x00" in raw_bytes[:4096]:
+        return None
+    try:
+        return raw_bytes.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return raw_bytes.decode("latin-1", errors="replace").strip()
+
+
+def _extract_pdf_text(raw_bytes: bytes) -> tuple[str, int]:
+    from pypdf import PdfReader
+
+    reader = PdfReader(io.BytesIO(raw_bytes))
+    page_count = len(reader.pages)
+    extracted_pages = []
+    for idx, page in enumerate(reader.pages, start=1):
+        txt = (page.extract_text() or "").strip()
+        if txt:
+            extracted_pages.append(f"--- Page {idx} ---\n{txt}")
+    return "\n\n".join(extracted_pages).strip(), page_count
+
+
+def _extract_docx_text(raw_bytes: bytes) -> str:
+    with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+        if "word/document.xml" not in zf.namelist():
+            raise ValueError("Missing word/document.xml")
+        root = ET.fromstring(zf.read("word/document.xml"))
+    paragraphs = []
+    for p in root.iter():
+        if p.tag.endswith("}p"):
+            text = "".join(node.text for node in p.iter() if node.tag.endswith("}t") and node.text)
+            if text.strip():
+                paragraphs.append(text.strip())
+    return "\n".join(paragraphs)
+
+
+def _extract_pptx_text(raw_bytes: bytes) -> tuple[str, int]:
+    with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+        slide_names = sorted(
+            n for n in zf.namelist() if n.startswith("ppt/slides/slide") and n.endswith(".xml")
+        )
+        slides = []
+        for idx, name in enumerate(slide_names, start=1):
+            root = ET.fromstring(zf.read(name))
+            texts = [node.text.strip() for node in root.iter() if node.tag.endswith("}t") and node.text and node.text.strip()]
+            if texts:
+                slides.append(f"--- Slide {idx} ---\n" + "\n".join(texts))
+    return "\n\n".join(slides), len(slide_names)
+
+
+def _extract_xlsx_text(raw_bytes: bytes) -> tuple[str, int]:
+    with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+        shared_strings: list[str] = []
+        if "xl/sharedStrings.xml" in zf.namelist():
+            ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+            for si in ss_root.iter():
+                if si.tag.endswith("}si"):
+                    shared_strings.append(
+                        "".join(t.text for t in si.iter() if t.tag.endswith("}t") and t.text)
+                    )
+        sheet_names = sorted(
+            n for n in zf.namelist() if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")
+        )
+        sheets = []
+        for idx, sname in enumerate(sheet_names, start=1):
+            root = ET.fromstring(zf.read(sname))
+            rows = []
+            for row in root.iter():
+                if not row.tag.endswith("}row"):
+                    continue
+                vals = []
+                for cell in row:
+                    if not cell.tag.endswith("}c"):
+                        continue
+                    ctype = cell.attrib.get("t", "")
+                    val_text = ""
+                    if ctype == "inlineStr":
+                        val_text = "".join(t.text for t in cell.iter() if t.tag.endswith("}t") and t.text)
+                    else:
+                        v_el = next((ch for ch in cell if ch.tag.endswith("}v") and ch.text is not None), None)
+                        if v_el is not None and v_el.text is not None:
+                            if ctype == "s":
+                                try:
+                                    val_text = shared_strings[int(v_el.text)]
+                                except Exception:
+                                    val_text = v_el.text
+                            else:
+                                val_text = v_el.text
+                    vals.append(val_text)
+                if any(v.strip() for v in vals):
+                    rows.append(" | ".join(vals))
+            if rows:
+                sheets.append(f"--- Sheet {idx} ---\n" + "\n".join(rows))
+    return "\n\n".join(sheets), len(sheet_names)
+
+
+def _extract_odt_text(raw_bytes: bytes) -> str:
+    with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+        if "content.xml" not in zf.namelist():
+            raise ValueError("Missing content.xml")
+        root = ET.fromstring(zf.read("content.xml"))
+    lines = []
+    for el in root.iter():
+        if el.tag.endswith(("}p", "}h")):
+            text = "".join(el.itertext()).strip()
+            if text:
+                lines.append(text)
+    return "\n".join(lines)
+
+
+def _extract_ipynb_text(raw_bytes: bytes) -> str:
+    nb = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+    lang = (
+        nb.get("metadata", {}).get("kernelspec", {}).get("language")
+        or nb.get("metadata", {}).get("language_info", {}).get("name")
+        or "python"
+    )
+    sections = []
+    for idx, cell in enumerate(nb.get("cells") or [], start=1):
+        ctype = cell.get("cell_type", "code")
+        source = cell.get("source", "")
+        src_text = "".join(source) if isinstance(source, list) else str(source)
+        src_text = src_text.strip()
+        if not src_text:
+            continue
+        if ctype == "markdown":
+            sections.append(f"<!-- Cell {idx} (markdown) -->\n{src_text}")
+        else:
+            block = f"```{lang}\n# Cell {idx}\n{src_text}\n```"
+            outs = []
+            for out in cell.get("outputs") or []:
+                txt = out.get("text")
+                if txt:
+                    outs.append("".join(txt) if isinstance(txt, list) else str(txt))
+                elif isinstance(out.get("data"), dict) and out["data"].get("text/plain"):
+                    tp = out["data"]["text/plain"]
+                    outs.append("".join(tp) if isinstance(tp, list) else str(tp))
+            if outs:
+                joined_out = "\n".join(outs).strip()[:1200]
+                if joined_out:
+                    block += f"\nOutput:\n```text\n{joined_out}\n```"
+            sections.append(block)
+    return "\n\n".join(sections)
+
+
+def _extract_zip_text(raw_bytes: bytes) -> str:
+    with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+        infos = [i for i in zf.infolist() if not i.is_dir()]
+        tree = [i.filename for i in infos[:120]]
+        blocks = ["Archive files:\n" + "\n".join(f"- {p}" for p in tree)]
+        total_read = 0
+        for info in infos[:40]:
+            parts = set(Path(info.filename).parts)
+            if parts & _ZIP_SKIP_DIRS or info.file_size > 2 * 1024 * 1024:
+                continue
+            if total_read > 5 * 1024 * 1024:
+                break
+            data = zf.read(info.filename)
+            total_read += len(data)
+            if info.filename.lower().endswith(".pdf"):
+                try:
+                    pdf_txt, _ = _extract_pdf_text(data)
+                    if pdf_txt:
+                        blocks.append(f'<file path="{info.filename}">\n{pdf_txt[:12000]}\n</file>')
+                except Exception:
+                    continue
+            else:
+                txt = _decode_plain_text(data)
+                if txt:
+                    blocks.append(f'<file path="{info.filename}">\n{txt[:12000]}\n</file>')
+    return "\n\n".join(blocks)
 
 
 @app.post("/api/files/extract", response_model=FileExtractResponse)
 def extract_uploaded_file(payload: FileExtractRequest) -> FileExtractResponse:
-    """Extract clean readable text from uploaded PDF or plain-text/code files."""
+    """Extract readable content from PDF, code, Office docs, notebooks, ZIP archives, and text files."""
     raw_b64 = payload.data_base64.strip()
     if raw_b64.startswith("data:") and "," in raw_b64:
         raw_b64 = raw_b64.split(",", 1)[1]
@@ -1115,62 +1302,52 @@ def extract_uploaded_file(payload: FileExtractRequest) -> FileExtractResponse:
         raise HTTPException(status_code=413, detail="File exceeds 50 MB limit.")
 
     name = Path(payload.filename).name.strip() or "uploaded-file"
-    is_pdf = payload.mime_type.lower() == "application/pdf" or name.lower().endswith(".pdf")
-
-    if is_pdf:
-        try:
-            from pypdf import PdfReader
-
-            reader = PdfReader(io.BytesIO(raw_bytes))
-            page_count = len(reader.pages)
-            extracted_pages = []
-            for idx, page in enumerate(reader.pages, start=1):
-                txt = (page.extract_text() or "").strip()
-                if txt:
-                    extracted_pages.append(f"--- Page {idx} ---\n{txt}")
-            text_content = "\n\n".join(extracted_pages).strip()
-        except Exception as exc:
-            raise HTTPException(status_code=422, detail=f"Could not read PDF: {exc}")
-
-        if not text_content:
-            raise HTTPException(
-                status_code=422,
-                detail="No selectable text found in this PDF (scanned PDFs can be uploaded as screenshots).",
-            )
-        truncated = len(text_content) > MAX_EXTRACTED_CHARS
-        if truncated:
-            text_content = text_content[:MAX_EXTRACTED_CHARS] + "\n\n[Truncated due to length]"
-        return FileExtractResponse(
-            name=name,
-            mime_type="application/pdf",
-            text_content=text_content,
-            page_count=page_count,
-            size_bytes=size_bytes,
-            truncated=truncated,
-        )
-
-    if b"\x00" in raw_bytes[:4096]:
-        raise HTTPException(
-            status_code=415,
-            detail="Unsupported binary file. Upload images, PDFs, or text/code/CSV/JSON files.",
-        )
+    lower_name = name.lower()
+    lower_mime = payload.mime_type.lower()
+    page_count: int | None = None
 
     try:
-        text_content = raw_bytes.decode("utf-8")
-    except UnicodeDecodeError:
-        text_content = raw_bytes.decode("latin-1", errors="replace")
+        if lower_mime == "application/pdf" or lower_name.endswith(".pdf"):
+            text_content, page_count = _extract_pdf_text(raw_bytes)
+            if not text_content:
+                raise HTTPException(
+                    status_code=422,
+                    detail="No selectable text found in this PDF (scanned PDFs can be uploaded as screenshots).",
+                )
+        elif lower_name.endswith(".ipynb"):
+            text_content = _extract_ipynb_text(raw_bytes)
+        elif lower_name.endswith(".docx"):
+            text_content = _extract_docx_text(raw_bytes)
+        elif lower_name.endswith(".pptx"):
+            text_content, page_count = _extract_pptx_text(raw_bytes)
+        elif lower_name.endswith(".xlsx"):
+            text_content, page_count = _extract_xlsx_text(raw_bytes)
+        elif lower_name.endswith(".odt"):
+            text_content = _extract_odt_text(raw_bytes)
+        elif lower_name.endswith(".zip"):
+            text_content = _extract_zip_text(raw_bytes)
+        else:
+            decoded = _decode_plain_text(raw_bytes)
+            if decoded is None:
+                raise HTTPException(
+                    status_code=415,
+                    detail=f"Binary file ({name}) has no readable text. Upload images, code, PDF, Office docs, or ZIP code archives.",
+                )
+            text_content = decoded
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"Could not read {name}: {exc}")
 
-    text_content = text_content.strip()
+    text_content, truncated = _finalize_extracted_text(text_content)
     if not text_content:
-        raise HTTPException(status_code=422, detail="Uploaded file contains no readable text.")
+        raise HTTPException(status_code=422, detail=f"{name} contains no readable content.")
 
-    truncated = len(text_content) > MAX_EXTRACTED_CHARS
-    if truncated:
-        text_content = text_content[:MAX_EXTRACTED_CHARS] + "\n\n[Truncated due to length]"
     return FileExtractResponse(
         name=name,
         mime_type=payload.mime_type or "text/plain",
         text_content=text_content,
+        page_count=page_count,
         size_bytes=size_bytes,
         truncated=truncated,
     )
