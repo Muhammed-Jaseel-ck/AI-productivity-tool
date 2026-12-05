@@ -148,7 +148,7 @@ class ChatAttachment(BaseModel):
     mime_type: str = Field(..., min_length=1, max_length=120)
     kind: Literal["image", "text"] = "text"
     text_content: str | None = Field(default=None, max_length=100000)
-    data_url: str | None = Field(default=None, max_length=8_000_000)
+    data_url: str | None = Field(default=None, max_length=75_000_000)
 
     @model_validator(mode="after")
     def validate_attachment(self) -> "ChatAttachment":
@@ -177,7 +177,7 @@ class ChatMessage(BaseModel):
 class FileExtractRequest(BaseModel):
     filename: str = Field(..., min_length=1, max_length=255)
     mime_type: str = Field(default="application/octet-stream", max_length=120)
-    data_base64: str = Field(..., min_length=1, max_length=16_000_000)
+    data_base64: str = Field(..., min_length=1, max_length=75_000_000)
 
 
 class FileExtractResponse(BaseModel):
@@ -1093,7 +1093,7 @@ def generate_image(payload: ImageRequest) -> ImageResponse:
     return _generate_pollinations_image(payload)
 
 
-MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 MAX_EXTRACTED_CHARS = 80_000
 
 
@@ -1112,7 +1112,7 @@ def extract_uploaded_file(payload: FileExtractRequest) -> FileExtractResponse:
     if size_bytes == 0:
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
     if size_bytes > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail="File exceeds 10 MB limit.")
+        raise HTTPException(status_code=413, detail="File exceeds 50 MB limit.")
 
     name = Path(payload.filename).name.strip() or "uploaded-file"
     is_pdf = payload.mime_type.lower() == "application/pdf" or name.lower().endswith(".pdf")

@@ -1521,8 +1521,8 @@ export default function App() {
     const processed = []
     for (const file of batch) {
       try {
-        if (file.size > 10 * 1024 * 1024) {
-          throw new Error(`${file.name} exceeds the 10 MB upload limit.`)
+        if (file.size > 50 * 1024 * 1024) {
+          throw new Error(`${file.name} exceeds the 50 MB upload limit.`)
         }
         const isImageFile =
           file.type.startsWith('image/') ||
