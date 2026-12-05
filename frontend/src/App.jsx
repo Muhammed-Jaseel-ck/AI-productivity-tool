@@ -16,6 +16,7 @@ import {
   Download,
   FileCode,
   FileText,
+  HardDrive,
   Image as ImageIcon,
   KeyRound,
   Loader2,
@@ -23,15 +24,37 @@ import {
   Mic,
   PanelLeft,
   Paperclip,
+  Pencil,
   RotateCcw,
+  ShieldCheck,
   Sparkles,
   Square,
   SquarePen,
   Trash2,
+  Upload,
+  UserPlus,
+  Users,
   X,
   Zap,
 } from 'lucide-react'
 import './App.css'
+import {
+  DEFAULT_PROFILE_ID,
+  MAX_DEVICE_CHATS,
+  clearLocalProfileData,
+  createLocalProfile,
+  deleteLocalFileRecord,
+  deleteLocalProfile,
+  estimateDeviceStorage,
+  exportUserWorkspaceFile,
+  importUserWorkspaceFile,
+  loadInitialDeviceState,
+  renameLocalProfile,
+  saveLocalFileRecord,
+  saveWorkspaceState,
+  switchLocalProfile,
+  triggerFileDownload,
+} from './localStore'
 
 const USE_LOCAL_BACKEND_ORIGIN =
   typeof window !== 'undefined' &&
@@ -43,9 +66,7 @@ const IMAGE_ENDPOINT = `${API_BASE_URL}/api/image`
 const EXTRACT_ENDPOINT = `${API_BASE_URL}/api/files/extract`
 const TRANSCRIBE_ENDPOINT = `${API_BASE_URL}/api/transcribe`
 const HEALTH_ENDPOINT = `${API_BASE_URL}/api/health`
-const STORAGE_KEY = 'ai_hub_chats_v1'
-const KEYS_STORAGE_KEY = 'ai_hub_custom_keys_v1'
-const MAX_SAVED_CHATS = 30
+const MAX_SAVED_CHATS = MAX_DEVICE_CHATS
 const MAX_CONTEXT_TURNS = 30
 const MAX_ATTACHMENTS = 4
 const SPEECH_LANGUAGES = [
@@ -374,85 +395,8 @@ function prepareImageDataUrl(file) {
   })
 }
 
-function loadSavedChats() {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY)
-    if (!raw) return []
-    const parsed = JSON.parse(raw)
-    return Array.isArray(parsed)
-      ? parsed.filter((c) => c && typeof c.id === 'string' && Array.isArray(c.messages))
-      : []
-  } catch {
-    return []
-  }
-}
-
-function saveChats(chats) {
-  const limited = chats.slice(0, MAX_SAVED_CHATS)
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(limited))
-    return
-  } catch {
-    // Strip oldest generated image or large attachment payloads cleanly if storage quota fills up
-    const trimmed = limited.map((c) => ({
-      ...c,
-      messages: c.messages.map((m) => ({ ...m })),
-    }))
-    for (let i = trimmed.length - 1; i >= 0; i -= 1) {
-      let changed = false
-      for (const msg of trimmed[i].messages) {
-        if (msg.imageUrl) {
-          delete msg.imageUrl
-          if (!msg.content) {
-            msg.content = msg.imagePrompt
-              ? `*(Image generated for "${msg.imagePrompt}")*`
-              : '*(Generated image)*'
-          }
-          changed = true
-        }
-        if (msg.attachments?.length) {
-          msg.attachments = msg.attachments.map((att) => ({
-            id: att.id,
-            name: att.name,
-            mime_type: att.mime_type,
-            kind: att.kind,
-            sizeBytes: att.sizeBytes,
-            page_count: att.page_count,
-          }))
-          changed = true
-        }
-      }
-      if (!changed) continue
-      try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(trimmed))
-        return
-      } catch {
-        // Keep trimming older entries
-      }
-    }
-  }
-}
-
-function loadCustomKeys() {
-  try {
-    const raw = localStorage.getItem(KEYS_STORAGE_KEY)
-    const parsed = raw ? JSON.parse(raw) : {}
-    return {
-      groq: typeof parsed?.groq === 'string' ? parsed.groq : '',
-      gemini: typeof parsed?.gemini === 'string' ? parsed.gemini : '',
-      tokenrouter: typeof parsed?.tokenrouter === 'string' ? parsed.tokenrouter : '',
-    }
-  } catch {
-    return { groq: '', gemini: '', tokenrouter: '' }
-  }
-}
-
-function saveCustomKeys(keys) {
-  try {
-    localStorage.setItem(KEYS_STORAGE_KEY, JSON.stringify(keys))
-  } catch {
-    // Ignore storage quota errors cleanly
-  }
+function emptyCustomKeys() {
+  return { groq: '', gemini: '', tokenrouter: '' }
 }
 
 function extractTextFromChildren(node) {
@@ -938,8 +882,346 @@ function MessageRow({
   )
 }
 
+function DeviceStorageModal({
+  isOpen,
+  onClose,
+  profiles,
+  activeProfileId,
+  chatsCount,
+  localFiles,
+  storageEstimate,
+  storageType,
+  onSwitchProfile,
+  onCreateProfile,
+  onRenameProfile,
+  onDeleteProfile,
+  onDownloadFile,
+  onDeleteFile,
+  onExportBackup,
+  onImportBackup,
+  onClearData,
+}) {
+  const [newUserName, setNewUserName] = useState('')
+  const [editingProfileId, setEditingProfileId] = useState(null)
+  const [editingName, setEditingName] = useState('')
+  const [confirmClear, setConfirmClear] = useState(false)
+  const [confirmDeleteId, setConfirmDeleteId] = useState(null)
+  const [importError, setImportError] = useState('')
+  const importInputRef = useRef(null)
+
+  useEffect(() => {
+    if (!isOpen) return undefined
+    const onEsc = (e) => {
+      if (e.key === 'Escape') onClose()
+    }
+    document.addEventListener('keydown', onEsc)
+    return () => document.removeEventListener('keydown', onEsc)
+  }, [isOpen, onClose])
+
+  if (!isOpen) return null
+
+  const activeProfile = profiles.find((p) => p.id === activeProfileId) || profiles[0]
+
+  const handleAddUser = async (e) => {
+    e.preventDefault()
+    if (!newUserName.trim()) return
+    await onCreateProfile(newUserName.trim())
+    setNewUserName('')
+  }
+
+  const handleCommitRename = async (profileId) => {
+    if (editingName.trim()) {
+      await onRenameProfile(profileId, editingName.trim())
+    }
+    setEditingProfileId(null)
+    setEditingName('')
+  }
+
+  const handleImportFileChange = async (e) => {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (!file) return
+    setImportError('')
+    try {
+      const text = await file.text()
+      await onImportBackup(text)
+    } catch (err) {
+      setImportError(err?.message || 'Could not import backup file.')
+    }
+  }
+
+  return (
+    <div
+      className="device-modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Local device storage and users"
+      onClick={onClose}
+    >
+      <div className="device-modal" onClick={(e) => e.stopPropagation()}>
+        <div className="device-modal-header">
+          <div className="device-modal-title-group">
+            <HardDrive size={16} />
+            <div>
+              <h3 className="device-modal-title">Device Storage & Users</h3>
+              <p className="device-modal-sub">
+                Saved only on this laptop or mobile ({storageType === 'indexeddb' ? 'IndexedDB' : 'Local'}) · Zero server storage
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            className="lightbox-close"
+            onClick={onClose}
+            aria-label="Close storage settings"
+          >
+            <X size={16} />
+          </button>
+        </div>
+
+        <div className="device-modal-body">
+          <div className="device-privacy-banner">
+            <ShieldCheck size={16} />
+            <div className="device-privacy-text">
+              <strong>100% Private to This Device</strong>
+              <span>
+                {activeProfile?.name || 'My Device'}: {chatsCount} chat{chatsCount === 1 ? '' : 's'} ·{' '}
+                {localFiles.length} file{localFiles.length === 1 ? '' : 's'} ·{' '}
+                {formatFileSize(storageEstimate.profileBytes || 0)} stored locally
+              </span>
+            </div>
+          </div>
+
+          <section className="device-section">
+            <div className="device-section-head">
+              <span className="device-section-title">
+                <Users size={13} />
+                <span>Separate Users on This Device</span>
+              </span>
+            </div>
+
+            <div className="device-profile-list">
+              {profiles.map((prof) => {
+                const isActive = prof.id === activeProfileId
+                const isEditing = editingProfileId === prof.id
+                return (
+                  <div key={prof.id} className={`device-profile-row ${isActive ? 'active' : ''}`}>
+                    {isEditing ? (
+                      <form
+                        className="device-inline-edit"
+                        onSubmit={(e) => {
+                          e.preventDefault()
+                          handleCommitRename(prof.id)
+                        }}
+                      >
+                        <input
+                          type="text"
+                          value={editingName}
+                          onChange={(e) => setEditingName(e.target.value)}
+                          maxLength={32}
+                          autoFocus
+                          aria-label="Profile name"
+                        />
+                        <button type="submit" className="device-mini-btn accent">
+                          Save
+                        </button>
+                      </form>
+                    ) : (
+                      <button
+                        type="button"
+                        className="device-profile-select"
+                        onClick={() => !isActive && onSwitchProfile(prof.id)}
+                      >
+                        <span className={`device-profile-dot ${isActive ? 'active' : ''}`} />
+                        <span className="device-profile-name">{prof.name}</span>
+                        {isActive && <span className="device-active-pill">Active</span>}
+                      </button>
+                    )}
+
+                    {!isEditing && (
+                      <div className="device-row-actions">
+                        <button
+                          type="button"
+                          className="device-icon-btn"
+                          title="Rename user"
+                          aria-label={`Rename ${prof.name}`}
+                          onClick={() => {
+                            setEditingProfileId(prof.id)
+                            setEditingName(prof.name)
+                          }}
+                        >
+                          <Pencil size={12} />
+                        </button>
+                        {profiles.length > 1 && (
+                          <button
+                            type="button"
+                            className={`device-icon-btn danger ${confirmDeleteId === prof.id ? 'confirming' : ''}`}
+                            title={
+                              confirmDeleteId === prof.id
+                                ? 'Click again to delete user and their files'
+                                : 'Delete user'
+                            }
+                            aria-label={`Delete ${prof.name}`}
+                            onClick={async () => {
+                              if (confirmDeleteId === prof.id) {
+                                setConfirmDeleteId(null)
+                                await onDeleteProfile(prof.id)
+                              } else {
+                                setConfirmDeleteId(prof.id)
+                              }
+                            }}
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+
+            <form className="device-add-user-form" onSubmit={handleAddUser}>
+              <input
+                type="text"
+                value={newUserName}
+                onChange={(e) => setNewUserName(e.target.value)}
+                placeholder="Add another user (e.g., Work, Alex, Mobile)…"
+                maxLength={32}
+                aria-label="New user name"
+              />
+              <button type="submit" className="device-mini-btn" disabled={!newUserName.trim()}>
+                <UserPlus size={13} />
+                <span>Add User</span>
+              </button>
+            </form>
+          </section>
+
+          <section className="device-section">
+            <div className="device-section-head">
+              <span className="device-section-title">
+                <FileText size={13} />
+                <span>
+                  {activeProfile?.name || 'My Device'}&apos;s Saved Files ({localFiles.length})
+                </span>
+              </span>
+            </div>
+
+            {localFiles.length === 0 ? (
+              <p className="device-empty-note">
+                Files you upload and images you create will be stored here privately on your device.
+              </p>
+            ) : (
+              <div className="device-files-list">
+                {localFiles.map((file) => (
+                  <div key={file.fileId} className="device-file-row">
+                    <span className="device-file-icon">
+                      {file.kind === 'image' ? (
+                        <ImageIcon size={14} />
+                      ) : CODE_EXTENSION_RE.test(file.name || '') ? (
+                        <FileCode size={14} />
+                      ) : (
+                        <FileText size={14} />
+                      )}
+                    </span>
+                    <div className="device-file-meta">
+                      <span className="device-file-name" title={file.name}>
+                        {file.name}
+                      </span>
+                      <span className="device-file-sub">
+                        {file.source === 'generated' ? 'Generated' : 'Uploaded'} ·{' '}
+                        {formatFileSize(file.sizeBytes || file.data_url?.length || file.text_content?.length || 0)}
+                      </span>
+                    </div>
+                    <div className="device-row-actions">
+                      <button
+                        type="button"
+                        className="device-icon-btn"
+                        title="Download to laptop / mobile"
+                        aria-label={`Download ${file.name}`}
+                        onClick={() => onDownloadFile(file)}
+                      >
+                        <Download size={13} />
+                      </button>
+                      <button
+                        type="button"
+                        className="device-icon-btn danger"
+                        title="Remove from device"
+                        aria-label={`Delete ${file.name}`}
+                        onClick={() => onDeleteFile(file.fileId)}
+                      >
+                        <Trash2 size={13} />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+
+          <section className="device-section">
+            <div className="device-section-head">
+              <span className="device-section-title">
+                <span>Your Backup File (Laptop / Mobile)</span>
+              </span>
+            </div>
+            <div className="device-backup-actions">
+              <button type="button" className="device-action-btn" onClick={onExportBackup}>
+                <Download size={13} />
+                <span>Export My File (.json)</span>
+              </button>
+              <button
+                type="button"
+                className="device-action-btn"
+                onClick={() => importInputRef.current?.click()}
+              >
+                <Upload size={13} />
+                <span>Import File (.json)</span>
+              </button>
+              <button
+                type="button"
+                className={`device-action-btn danger ${confirmClear ? 'confirming' : ''}`}
+                onClick={async () => {
+                  if (confirmClear) {
+                    setConfirmClear(false)
+                    await onClearData()
+                  } else {
+                    setConfirmClear(true)
+                  }
+                }}
+              >
+                <Trash2 size={13} />
+                <span>{confirmClear ? 'Click again to wipe' : 'Clear My Data'}</span>
+              </button>
+              <input
+                ref={importInputRef}
+                type="file"
+                accept=".json,application/json"
+                className="sr-only-input"
+                onChange={handleImportFileChange}
+              />
+            </div>
+            {importError && <p className="device-error-note">{importError}</p>}
+          </section>
+        </div>
+      </div>
+    </div>
+  )
+}
+
 export default function App() {
-  const [chats, setChats] = useState(loadSavedChats)
+  const [profiles, setProfiles] = useState([{ id: DEFAULT_PROFILE_ID, name: 'My Device' }])
+  const [activeProfileId, setActiveProfileId] = useState(DEFAULT_PROFILE_ID)
+  const [localFiles, setLocalFiles] = useState([])
+  const [storageType, setStorageType] = useState('indexeddb')
+  const [storageReady, setStorageReady] = useState(false)
+  const [storageModalOpen, setStorageModalOpen] = useState(false)
+  const [storageEstimate, setStorageEstimate] = useState({
+    profileBytes: 0,
+    browserQuota: null,
+    browserUsage: null,
+  })
+  const [chats, setChats] = useState([])
   const [activeChatId, setActiveChatId] = useState(null)
   const [selectedMode, setSelectedMode] = useState('general')
   const [selectedProvider, setSelectedProvider] = useState('groq')
@@ -956,7 +1238,7 @@ export default function App() {
     tokenrouter: true,
     gemini: true,
   })
-  const [customKeys, setCustomKeys] = useState(loadCustomKeys)
+  const [customKeys, setCustomKeys] = useState(emptyCustomKeys)
   const [keyDraft, setKeyDraft] = useState('')
   const [error, setError] = useState('')
   const [sidebarOpen, setSidebarOpen] = useState(false)
@@ -989,6 +1271,7 @@ export default function App() {
   const discardRecordingRef = useRef(false)
   const recordTimerRef = useRef(null)
   const speechLangRef = useRef('auto')
+  const activeProfileIdRef = useRef(DEFAULT_PROFILE_ID)
   const autoScrollRef = useRef(true)
   const userPickedProviderRef = useRef(false)
 
@@ -1022,10 +1305,114 @@ export default function App() {
     return groups
   }, [chats])
 
-  // Persist chats to localStorage
+  const applyLoadedDeviceState = useCallback((state) => {
+    if (!state) return
+    const nextProfiles = state.profiles?.length
+      ? state.profiles
+      : [{ id: DEFAULT_PROFILE_ID, name: 'My Device' }]
+    const nextProfileId = state.activeProfileId || nextProfiles[0].id
+    const ws = state.workspace || {}
+    const prefs = ws.preferences || {}
+    const savedModels = prefs.selectedModels || {}
+
+    activeProfileIdRef.current = nextProfileId
+    setProfiles(nextProfiles)
+    setActiveProfileId(nextProfileId)
+    setLocalFiles(state.files || [])
+    if (state.storageType) setStorageType(state.storageType)
+
+    setChats(Array.isArray(ws.chats) ? ws.chats : [])
+    setActiveChatId(ws.activeChatId || null)
+    setCustomKeys(ws.customKeys || emptyCustomKeys())
+    setSelectedMode(MODES.some((m) => m.id === prefs.selectedMode) ? prefs.selectedMode : 'general')
+
+    const restProv = ['groq', 'gemini', 'tokenrouter'].includes(prefs.selectedProvider)
+      ? prefs.selectedProvider
+      : 'groq'
+    setSelectedProvider(restProv)
+    userPickedProviderRef.current = restProv !== 'groq' || (ws.chats || []).length > 0
+
+    setSelectedModels({
+      groq: savedModels.groq || DEFAULT_MODEL_CATALOG.groq[0],
+      tokenrouter: savedModels.tokenrouter || DEFAULT_MODEL_CATALOG.tokenrouter[0],
+      gemini: savedModels.gemini || DEFAULT_MODEL_CATALOG.gemini[0],
+    })
+    setImageProvider(prefs.imageProvider || 'pollinations')
+    setImageModel(prefs.imageModel || 'flux')
+    setImageAspectRatio(prefs.imageAspectRatio || '1:1')
+    const nextLang = ['auto', 'en', 'ml'].includes(prefs.speechLang) ? prefs.speechLang : 'auto'
+    speechLangRef.current = nextLang
+    setSpeechLang(nextLang)
+
+    setPrompt('')
+    setAttachments([])
+    setError('')
+    setShowScrollBtn(false)
+  }, [])
+
+  // Load this device's isolated user profiles, chats, and local files on startup
   useEffect(() => {
-    saveChats(chats)
-  }, [chats])
+    let cancelled = false
+    loadInitialDeviceState()
+      .then((state) => {
+        if (cancelled) return
+        applyLoadedDeviceState(state)
+        setStorageReady(true)
+      })
+      .catch(() => {
+        if (!cancelled) setStorageReady(true)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [applyLoadedDeviceState])
+
+  // Persist current user's workspace cleanly on this device (IndexedDB)
+  useEffect(() => {
+    if (!storageReady) return undefined
+    const profileIdToSave = activeProfileId
+    const timer = setTimeout(() => {
+      saveWorkspaceState(profileIdToSave, {
+        chats,
+        activeChatId,
+        customKeys,
+        preferences: {
+          selectedMode,
+          selectedProvider,
+          selectedModels,
+          imageProvider,
+          imageModel,
+          imageAspectRatio,
+          speechLang,
+        },
+      })
+    }, 160)
+    return () => clearTimeout(timer)
+  }, [
+    storageReady,
+    activeProfileId,
+    chats,
+    activeChatId,
+    customKeys,
+    selectedMode,
+    selectedProvider,
+    selectedModels,
+    imageProvider,
+    imageModel,
+    imageAspectRatio,
+    speechLang,
+  ])
+
+  useEffect(() => {
+    if (!storageModalOpen) return undefined
+    let cancelled = false
+    estimateDeviceStorage({ chats }, localFiles).then((est) => {
+      if (!cancelled) setStorageEstimate(est)
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [storageModalOpen, chats, localFiles])
 
   // Track PWA installability & standalone mode
   useEffect(() => {
@@ -1670,6 +2057,21 @@ export default function App() {
       }
 
       const data = await res.json()
+      const imgFileExt = data.image_data_url?.startsWith('data:image/png') ? 'png' : 'jpg'
+      const imgRecord = await saveLocalFileRecord(activeProfileIdRef.current, {
+        fileId: `img-${assistantMsgId}`,
+        chatId,
+        name: `${(imagePromptText || 'generated-image').slice(0, 36).trim() || 'generated-image'}.${imgFileExt}`,
+        mime_type: imgFileExt === 'png' ? 'image/png' : 'image/jpeg',
+        kind: 'image',
+        sizeBytes: data.image_data_url?.length || 0,
+        data_url: data.image_data_url,
+        source: 'generated',
+      })
+      setLocalFiles((prev) => [
+        imgRecord,
+        ...prev.filter((f) => f.fileId !== imgRecord.fileId),
+      ])
       updateAssistantMessage({
         imageUrl: data.image_data_url,
         imagePrompt: imagePromptText,
@@ -1714,6 +2116,23 @@ export default function App() {
     setError('')
     setUploadingCount((c) => c + batch.length)
 
+    const storeOnDevice = async (attItem, rawBuffer) => {
+      const saved = await saveLocalFileRecord(activeProfileIdRef.current, {
+        fileId: attItem.id,
+        chatId: activeChatId,
+        name: attItem.name,
+        mime_type: attItem.mime_type,
+        kind: attItem.kind,
+        sizeBytes: attItem.sizeBytes,
+        page_count: attItem.page_count,
+        text_content: attItem.text_content,
+        data_url: attItem.data_url,
+        rawBuffer,
+        source: 'upload',
+      })
+      setLocalFiles((prev) => [saved, ...prev.filter((f) => f.fileId !== saved.fileId)])
+    }
+
     const processed = []
     for (const file of batch) {
       try {
@@ -1728,22 +2147,27 @@ export default function App() {
             RASTER_IMAGE_RE.test(lowerName))
 
         if (isRasterImage) {
-          const { data_url, mime_type } = await prepareImageDataUrl(file)
-          processed.push({
+          const [{ data_url, mime_type }, rawBuffer] = await Promise.all([
+            prepareImageDataUrl(file),
+            file.arrayBuffer(),
+          ])
+          const attItem = {
             id: makeId('att'),
             name: file.name || 'image.png',
             mime_type,
             kind: 'image',
             data_url,
             sizeBytes: file.size,
-          })
+          }
+          await storeOnDevice(attItem, rawBuffer)
+          processed.push(attItem)
           continue
         }
 
         const needsServerExtract =
           file.type === 'application/pdf' || SERVER_EXTRACT_RE.test(lowerName)
 
-        if (!needsServerExtract && file.size <= 900_000) {
+        if (!needsServerExtract && file.size <= 15 * 1024 * 1024) {
           const rawText = await file.text()
           if (!rawText.includes('\u0000') && !rawText.includes('\ufffd')) {
             const trimmedText = rawText.trim()
@@ -1754,14 +2178,17 @@ export default function App() {
               trimmedText.length > 80_000
                 ? `${trimmedText.slice(0, 80_000)}\n\n[Truncated due to length]`
                 : trimmedText
-            processed.push({
+            const rawBuffer = await file.arrayBuffer()
+            const attItem = {
               id: makeId('att'),
               name: file.name,
               mime_type: file.type || 'text/plain',
               kind: 'text',
               text_content: capped,
               sizeBytes: file.size,
-            })
+            }
+            await storeOnDevice(attItem, rawBuffer)
+            processed.push(attItem)
             continue
           }
         }
@@ -1780,7 +2207,7 @@ export default function App() {
         if (!res.ok) {
           throw new Error(body?.detail || `Could not read ${file.name}.`)
         }
-        processed.push({
+        const attItem = {
           id: makeId('att'),
           name: body.name || file.name,
           mime_type: body.mime_type || file.type || 'text/plain',
@@ -1788,7 +2215,9 @@ export default function App() {
           text_content: body.text_content,
           page_count: body.page_count,
           sizeBytes: file.size,
-        })
+        }
+        await storeOnDevice(attItem, buffer)
+        processed.push(attItem)
       } catch (err) {
         setError(err.message || `Failed to attach ${file.name}.`)
       }
@@ -2018,7 +2447,6 @@ export default function App() {
     if (!cleaned) return
     const next = { ...customKeys, [selectedProvider]: cleaned }
     setCustomKeys(next)
-    saveCustomKeys(next)
     setKeyDraft('')
     setError('')
   }
@@ -2026,8 +2454,90 @@ export default function App() {
   const handleClearCustomKey = () => {
     const next = { ...customKeys, [selectedProvider]: '' }
     setCustomKeys(next)
-    saveCustomKeys(next)
   }
+
+  const stopActiveSessionBeforeSwitch = () => {
+    stopStreaming()
+    if (isRecording) stopRecording(true)
+  }
+
+  const handleSwitchProfile = async (profileId) => {
+    stopActiveSessionBeforeSwitch()
+    const next = await switchLocalProfile(profileId)
+    applyLoadedDeviceState(next)
+  }
+
+  const handleCreateProfile = async (name) => {
+    stopActiveSessionBeforeSwitch()
+    const next = await createLocalProfile(name)
+    applyLoadedDeviceState(next)
+  }
+
+  const handleRenameProfile = async (profileId, name) => {
+    const nextProfiles = await renameLocalProfile(profileId, name)
+    if (nextProfiles) setProfiles(nextProfiles)
+  }
+
+  const handleDeleteProfile = async (profileId) => {
+    stopActiveSessionBeforeSwitch()
+    const next = await deleteLocalProfile(profileId)
+    if (next) applyLoadedDeviceState(next)
+  }
+
+  const handleDeleteLocalFile = async (fileId) => {
+    await deleteLocalFileRecord(activeProfileId, fileId)
+    setLocalFiles((prev) => prev.filter((f) => f.fileId !== fileId))
+  }
+
+  const handleExportBackup = () => {
+    const activeProfile = profiles.find((p) => p.id === activeProfileId) || profiles[0]
+    exportUserWorkspaceFile(
+      activeProfile,
+      {
+        chats,
+        preferences: {
+          selectedMode,
+          selectedProvider,
+          selectedModels,
+          imageProvider,
+          imageModel,
+          imageAspectRatio,
+          speechLang,
+        },
+      },
+      localFiles
+    )
+  }
+
+  const handleImportBackup = async (jsonText) => {
+    stopActiveSessionBeforeSwitch()
+    const next = await importUserWorkspaceFile(jsonText)
+    applyLoadedDeviceState(next)
+  }
+
+  const handleClearProfileData = async () => {
+    stopActiveSessionBeforeSwitch()
+    const next = await clearLocalProfileData(activeProfileId, {
+      customKeys,
+      preferences: {
+        selectedMode,
+        selectedProvider,
+        selectedModels,
+        imageProvider,
+        imageModel,
+        imageAspectRatio,
+        speechLang,
+      },
+    })
+    setChats(next.workspace.chats)
+    setActiveChatId(null)
+    setLocalFiles(next.files)
+    setAttachments([])
+    setPrompt('')
+    setError('')
+  }
+
+  const activeProfile = profiles.find((p) => p.id === activeProfileId) || profiles[0]
 
   const activeProviderReady =
     availableProviders[selectedProvider] || Boolean(customKeys[selectedProvider])
@@ -2139,14 +2649,29 @@ export default function App() {
           </div>
         </div>
 
-        {installPrompt && !isStandalone && (
-          <div className="sidebar-footer">
+        <div className="sidebar-footer">
+          <button
+            type="button"
+            className="device-storage-btn"
+            onClick={() => setStorageModalOpen(true)}
+            title="Manage local device storage, separate users, and saved files"
+          >
+            <HardDrive size={14} className="device-storage-icon" />
+            <span className="device-storage-text">
+              <span className="device-storage-name">{activeProfile?.name || 'My Device'}</span>
+              <span className="device-storage-meta">
+                On device · {localFiles.length} file{localFiles.length === 1 ? '' : 's'}
+              </span>
+            </span>
+          </button>
+
+          {installPrompt && !isStandalone && (
             <button type="button" className="install-app-btn" onClick={handleInstallApp}>
               <Download size={14} />
               <span>Install App</span>
             </button>
-          </div>
-        )}
+          )}
+        </div>
       </aside>
 
       {/* Main Workspace */}
@@ -2606,6 +3131,26 @@ export default function App() {
           </div>
         </div>
       </main>
+
+      <DeviceStorageModal
+        isOpen={storageModalOpen}
+        onClose={() => setStorageModalOpen(false)}
+        profiles={profiles}
+        activeProfileId={activeProfileId}
+        chatsCount={chats.length}
+        localFiles={localFiles}
+        storageEstimate={storageEstimate}
+        storageType={storageType}
+        onSwitchProfile={handleSwitchProfile}
+        onCreateProfile={handleCreateProfile}
+        onRenameProfile={handleRenameProfile}
+        onDeleteProfile={handleDeleteProfile}
+        onDownloadFile={triggerFileDownload}
+        onDeleteFile={handleDeleteLocalFile}
+        onExportBackup={handleExportBackup}
+        onImportBackup={handleImportBackup}
+        onClearData={handleClearProfileData}
+      />
 
       {previewImage && (
         <div

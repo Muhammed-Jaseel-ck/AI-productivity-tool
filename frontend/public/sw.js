@@ -1,4 +1,4 @@
-const CACHE_NAME = 'ai-hub-shell-v17'
+const CACHE_NAME = 'ai-hub-shell-v18'
 const APP_SHELL = [
   '/',
   '/index.html',

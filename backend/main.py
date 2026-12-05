@@ -21,7 +21,7 @@ from urllib.parse import quote
 
 import httpx
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, model_validator
@@ -137,6 +137,16 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def add_stateless_no_store_headers(request: Request, call_next):
+    """Ensure API responses never get cached by proxies or shared intermediaries."""
+    response = await call_next(request)
+    if request.url.path.startswith("/api"):
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private"
+        response.headers["Pragma"] = "no-cache"
+    return response
 
 
 # ---------------------------------------------------------------------------
@@ -1037,6 +1047,7 @@ def health_check() -> dict[str, object]:
         "available_models": SELECTABLE_MODELS,
         "image_models": IMAGE_MODEL_CATALOG,
         "developer": "Jaseel",
+        "zero_server_storage": True,
         "groq_configured": groq_ok,
         "gemini_configured": gemini_ok,
         "tokenrouter_configured": tokenrouter_ok,
