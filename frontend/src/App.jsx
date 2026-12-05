@@ -166,11 +166,6 @@ const MODES = [
     subtitle: 'Writing, planning & everyday productivity',
     placeholder: 'Ask anything…',
     icon: Sparkles,
-    starters: [
-      { title: 'Morning routine', prompt: 'Create a focused 5-step morning productivity routine' },
-      { title: 'Follow-up email', prompt: 'Draft a polite follow-up email after a client demo' },
-      { title: 'Work comparison', prompt: 'Summarize the pros and cons of remote vs. hybrid work in a table' },
-    ],
   },
   {
     id: 'study',
@@ -179,11 +174,6 @@ const MODES = [
     subtitle: 'Clear explanations, flashcards & practice quizzes',
     placeholder: 'Ask to explain a topic, quiz you, or make flashcards…',
     icon: BookOpen,
-    starters: [
-      { title: 'HTTP & REST quiz', prompt: 'Explain how HTTP & REST APIs work, then give me a 3-question quiz' },
-      { title: 'Big-O flashcards', prompt: 'Create 5 flashcards for Big-O time complexity basics' },
-      { title: 'Python practice', prompt: 'Teach me Python list comprehensions with examples and a quick test' },
-    ],
   },
   {
     id: 'coding',
@@ -192,11 +182,6 @@ const MODES = [
     subtitle: 'React components, APIs, CSS & debugging',
     placeholder: 'Describe a feature, component, bug, or architecture question…',
     icon: Code2,
-    starters: [
-      { title: 'React pricing card', prompt: 'Build a responsive React pricing card component with clean CSS' },
-      { title: 'FastAPI validation', prompt: 'Write a FastAPI endpoint with Pydantic validation and error handling' },
-      { title: 'Debounce hook', prompt: 'Explain how to debounce search inputs in React using a custom hook' },
-    ],
   },
   {
     id: 'image',
@@ -205,11 +190,6 @@ const MODES = [
     subtitle: 'Generate custom images in seconds — free with Flux, no extra key needed',
     placeholder: 'Describe the image you want to create…',
     icon: ImageIcon,
-    starters: [
-      { title: 'Obsidian workspace', prompt: 'Minimal dark obsidian desk setup with soft rim lighting, clean product photography' },
-      { title: 'Neon cityscape', prompt: 'Rainy cyberpunk Tokyo street at night with glowing neon reflections, cinematic lighting' },
-      { title: 'Frosted 3D art', prompt: 'Floating frosted glass geometric sculpture on matte charcoal background, studio render' },
-    ],
   },
 ]
 
@@ -1008,6 +988,7 @@ export default function App() {
   const audioChunksRef = useRef([])
   const discardRecordingRef = useRef(false)
   const recordTimerRef = useRef(null)
+  const speechLangRef = useRef('auto')
   const autoScrollRef = useRef(true)
   const userPickedProviderRef = useRef(false)
 
@@ -1234,7 +1215,7 @@ export default function App() {
         body: JSON.stringify({
           audio_base64: arrayBufferToBase64(buffer),
           mime_type: mimeType || blob.type || 'audio/webm',
-          language: speechLang,
+          language: speechLangRef.current,
           ...(customKeys.groq ? { api_key: customKeys.groq } : {}),
         }),
       })
@@ -1276,7 +1257,7 @@ export default function App() {
         return
       }
       const recognition = new SpeechRec()
-      recognition.lang = speechLang === 'ml' ? 'ml-IN' : 'en-US'
+      recognition.lang = speechLangRef.current === 'ml' ? 'ml-IN' : 'en-US'
       recognition.interimResults = false
       recognition.onresult = (event) => {
         const text = event.results?.[0]?.[0]?.transcript?.trim() || ''
@@ -1362,11 +1343,9 @@ export default function App() {
     }
   }
 
-  const cycleSpeechLanguage = () => {
-    setSpeechLang((prev) => {
-      const idx = SPEECH_LANGUAGES.findIndex((l) => l.id === prev)
-      return SPEECH_LANGUAGES[(idx + 1) % SPEECH_LANGUAGES.length].id
-    })
+  const selectSpeechLanguage = (langId) => {
+    speechLangRef.current = langId
+    setSpeechLang(langId)
   }
 
   const startNewChat = () => {
@@ -2434,7 +2413,7 @@ export default function App() {
                           key={lang.id}
                           type="button"
                           className={`recording-lang-pill ${speechLang === lang.id ? 'active' : ''}`}
-                          onClick={() => setSpeechLang(lang.id)}
+                          onClick={() => selectSpeechLanguage(lang.id)}
                           title={lang.title}
                         >
                           {lang.label}
@@ -2575,17 +2554,6 @@ export default function App() {
                   <div className="chat-composer-actions">
                     <button
                       type="button"
-                      className="speech-lang-btn"
-                      onClick={cycleSpeechLanguage}
-                      disabled={isStreaming || isTranscribing}
-                      title={`Voice language: ${(SPEECH_LANGUAGES.find((l) => l.id === speechLang) || SPEECH_LANGUAGES[0]).title} (click to switch Auto / EN / മലയാളം)`}
-                      aria-label="Switch voice input language"
-                    >
-                      {(SPEECH_LANGUAGES.find((l) => l.id === speechLang) || SPEECH_LANGUAGES[0]).label}
-                    </button>
-
-                    <button
-                      type="button"
                       className={`mic-btn ${isRecording ? 'recording' : ''}`}
                       onClick={() => (isRecording ? stopRecording(false) : startRecording())}
                       disabled={isStreaming || isTranscribing}
@@ -2636,25 +2604,6 @@ export default function App() {
               </form>
             </div>
           </div>
-
-          {isEmptyChat && (
-            <div className="starter-wrap">
-              <div className="starter-grid">
-                {currentMode.starters.map((s) => (
-                  <button
-                    key={s.title}
-                    type="button"
-                    className="starter-card"
-                    onClick={() => sendMessage(s.prompt)}
-                    disabled={isStreaming}
-                  >
-                    <span className="starter-card-title">{s.title}</span>
-                    <span className="starter-card-prompt">{s.prompt}</span>
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
         </div>
       </main>
 

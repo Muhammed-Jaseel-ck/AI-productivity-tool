@@ -1239,6 +1239,7 @@
 .workspace-stage.is-empty .composer-dock {
   background: transparent;
   padding: 0 20px;
+  margin-bottom: auto;
 }
 
 .composer-dock-inner {
@@ -1522,31 +1523,6 @@
   flex-shrink: 0;
 }
 
-.speech-lang-btn {
-  height: 28px;
-  padding: 0 9px;
-  border-radius: 999px;
-  border: 1px solid var(--border-subtle);
-  background: rgba(255, 255, 255, 0.035);
-  color: var(--text-secondary);
-  font-size: 11px;
-  font-weight: 500;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
-}
-
-.speech-lang-btn:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.08);
-  border-color: var(--border-medium);
-  color: var(--text-primary);
-}
-
-.speech-lang-btn:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-
 .mic-btn {
   width: 32px;
   height: 32px;
@@ -1720,63 +1696,6 @@
   background: rgba(239, 68, 68, 0.18);
   border-color: rgba(239, 68, 68, 0.42);
   color: #fca5a5;
-}
-
-/* Empty State Starter Cards */
-.starter-wrap {
-  padding: 14px 20px 0;
-  margin-bottom: auto;
-  animation: fade-rise 0.28s ease-out;
-}
-
-.starter-grid {
-  max-width: 740px;
-  width: 100%;
-  margin: 0 auto;
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px;
-}
-
-.starter-card {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  padding: 11px 13px;
-  border-radius: 12px;
-  border: 1px solid var(--border-subtle);
-  background: rgba(255, 255, 255, 0.022);
-  color: var(--text-primary);
-  text-align: left;
-  cursor: pointer;
-  transition: background-color 0.14s ease, border-color 0.14s ease, transform 0.12s ease;
-}
-
-.starter-card:hover:not(:disabled) {
-  background: var(--bg-surface);
-  border-color: var(--border-strong);
-  transform: translateY(-1px);
-}
-
-.starter-card:disabled {
-  opacity: 0.55;
-  cursor: not-allowed;
-}
-
-.starter-card-title {
-  font-size: 12.5px;
-  font-weight: 500;
-  color: var(--text-primary);
-}
-
-.starter-card-prompt {
-  font-size: 11.5px;
-  color: var(--text-muted);
-  line-height: 1.4;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
 }
 
 /* Markdown Styling */
@@ -2013,10 +1932,6 @@
     padding: 0 12px;
   }
 
-  .starter-grid {
-    grid-template-columns: 1fr;
-  }
-
   .user-bubble {
     max-width: 86%;
   }
@@ -2030,7 +1945,6 @@
   }
 
   .workspace-stage.is-empty .composer-dock,
-  .starter-wrap,
   .workspace-stage.is-empty .chat-thread {
     padding-left: 14px;
     padding-right: 14px;
